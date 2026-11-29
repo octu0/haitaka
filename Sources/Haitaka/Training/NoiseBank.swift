@@ -1,5 +1,127 @@
 import Foundation
 
+/// One clip of a noise bank: samples held in memory, or the 16-bit samples of a 16 kHz mono WAV mapped from its file.
+/// A mapped clip takes no memory of its own: the OS reads its pages from the file when they are touched and can drop
+/// them again without swapping.
+public struct NoiseClip: @unchecked Sendable {
+    private let floats: [Float]
+    private let mapped: Data?
+    private let byteOffset: Int
+    public let count: Int
+
+    public init(floats: [Float]) {
+        self.floats = floats
+        self.mapped = nil
+        self.byteOffset = 0
+        self.count = floats.count
+    }
+
+    /// Maps a 16 kHz mono 16-bit PCM WAV. nil for any other format or an unreadable file. Only the RIFF chunk headers
+    /// are read here; the samples stay in the file until used.
+    public init?(mappedWavAt path: String) {
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else {
+            return nil
+        }
+        guard let layout = Self.pcm16MonoLayout(data) else {
+            return nil
+        }
+        self.floats = []
+        self.mapped = data
+        self.byteOffset = layout.offset
+        self.count = layout.samples
+    }
+
+    /// Offset and sample count of the data chunk of a 16 kHz mono 16-bit PCM WAV, walking the chunk headers.
+    static func pcm16MonoLayout(_ data: Data) -> (offset: Int, samples: Int)? {
+        return data.withUnsafeBytes { raw -> (offset: Int, samples: Int)? in
+            let n = raw.count
+            func u32(_ o: Int) -> Int {
+                return Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: o, as: UInt32.self)))
+            }
+            func u16(_ o: Int) -> Int {
+                return Int(UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: o, as: UInt16.self)))
+            }
+            func tag(_ o: Int, _ text: String) -> Bool {
+                let bytes = Array(text.utf8)
+                var k = 0
+                while k < 4 {
+                    if raw[o + k] != bytes[k] {
+                        return false
+                    }
+                    k += 1
+                }
+                return true
+            }
+            if n < 12 || tag(0, "RIFF") != true || tag(8, "WAVE") != true {
+                return nil
+            }
+            var formatOK = false
+            var offset = 12
+            while offset + 8 <= n {
+                let size = u32(offset + 4)
+                if tag(offset, "fmt ") && 16 <= size && offset + 8 + 16 <= n {
+                    let code = u16(offset + 8)
+                    formatOK = code == 1 && u16(offset + 10) == 1 && u32(offset + 12) == 16000 && u16(offset + 22) == 16
+                }
+                if tag(offset, "data") {
+                    if formatOK != true {
+                        return nil
+                    }
+                    let body = offset + 8
+                    return (body, max(0, min(size, n - body)) / 2)
+                }
+                offset += 8 + size + (size & 1)
+            }
+            return nil
+        }
+    }
+
+    /// `n` samples starting at `offset`, wrapping around the end of the clip.
+    public func wrapped(from offset: Int, count n: Int) -> [Float] {
+        var out = [Float](repeating: 0.0, count: max(0, n))
+        if count <= 0 || n <= 0 {
+            return out
+        }
+        var j = offset % count
+        if let data = mapped {
+            let scale: Float = 1.0 / 32768.0
+            let base = byteOffset
+            data.withUnsafeBytes { raw in
+                var i = 0
+                while i < n {
+                    let bits = raw.loadUnaligned(fromByteOffset: base + j * 2, as: UInt16.self)
+                    out[i] = Float(Int16(bitPattern: UInt16(littleEndian: bits))) * scale
+                    j += 1
+                    if count <= j {
+                        j = 0
+                    }
+                    i += 1
+                }
+            }
+            return out
+        }
+        var i = 0
+        while i < n {
+            out[i] = floats[j]
+            j += 1
+            if count <= j {
+                j = 0
+            }
+            i += 1
+        }
+        return out
+    }
+
+    /// Every sample.
+    public func samples() -> [Float] {
+        if mapped == nil {
+            return floats
+        }
+        return wrapped(from: 0, count: count)
+    }
+}
+
 /// Bank of interfering audio mixed into utterances during training while the label stays the utterance's own text.
 ///
 /// Clips from a JSONL manifest (`{"path": ...}`) are held as 16 kHz mono PCM. A clean recording (its quietest frames
@@ -36,7 +158,7 @@ public final class NoiseBank: @unchecked Sendable {
     public static let voiceProbability: Double = 0.3
     public static let voiceSNRRange: ClosedRange<Float> = 0.0...10.0
 
-    private let clips: [[Float]]
+    private let clips: [NoiseClip]
     public let probability: Double
     public let recordedProbability: Double
     public let snrRange: ClosedRange<Float>
@@ -55,10 +177,18 @@ public final class NoiseBank: @unchecked Sendable {
     }
 
     /// `clips` are 16 kHz mono PCM. Empty clips are dropped.
-    public init(clips: [[Float]], probability: Double = NoiseBank.probability,
+    public convenience init(clips: [[Float]], probability: Double = NoiseBank.probability,
+                            recordedProbability: Double = NoiseBank.recordedProbability,
+                            snrRange: ClosedRange<Float> = NoiseBank.snrRange, placement: Placement = .tiled) {
+        self.init(noiseClips: clips.map { NoiseClip(floats: $0) }, probability: probability,
+                  recordedProbability: recordedProbability, snrRange: snrRange, placement: placement)
+    }
+
+    /// Empty clips are dropped.
+    public init(noiseClips: [NoiseClip], probability: Double = NoiseBank.probability,
                 recordedProbability: Double = NoiseBank.recordedProbability,
                 snrRange: ClosedRange<Float> = NoiseBank.snrRange, placement: Placement = .tiled) {
-        self.clips = clips.filter { $0.isEmpty != true }
+        self.clips = noiseClips.filter { 0 < $0.count }
         self.probability = probability
         self.recordedProbability = recordedProbability
         self.snrRange = snrRange
@@ -91,8 +221,33 @@ public final class NoiseBank: @unchecked Sendable {
         return clips
     }
 
+    /// Loads the clips of a JSONL manifest (`path` key): 16 kHz mono 16-bit WAVs are mapped from their files, other files
+    /// are decoded and resampled into memory. Unreadable files are skipped.
+    public static func loadNoiseClips(manifestPath: String) throws -> [NoiseClip] {
+        let content = try String(contentsOfFile: manifestPath, encoding: .utf8)
+        var clips: [NoiseClip] = []
+        for line in content.split(separator: "\n") {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let path = obj["path"] as? String else {
+                continue
+            }
+            if let mapped = NoiseClip(mappedWavAt: path) {
+                clips.append(mapped)
+                continue
+            }
+            guard let wav = SpeechDataset.loadWavFile(path: path) else {
+                continue
+            }
+            let pcm = SpeechDataset.resampleTo16k(pcmData: wav.pcmData, sampleRate: wav.sampleRate)
+            if pcm.isEmpty != true {
+                clips.append(NoiseClip(floats: pcm))
+            }
+        }
+        return clips
+    }
+
     public convenience init(manifestPath: String) throws {
-        self.init(clips: try Self.loadClips(manifestPath: manifestPath))
+        self.init(noiseClips: try Self.loadNoiseClips(manifestPath: manifestPath))
     }
 
     /// Mixes noise into 16 kHz speech PCM. Returns the input unchanged when skipped by probability or when the speech is silent.
@@ -117,14 +272,14 @@ public final class NoiseBank: @unchecked Sendable {
         let clip = clips[Int.random(in: 0..<clips.count, using: &rng)]
         if placement == .once {
             let start = Int.random(in: -(clip.count / 2)...max(-(clip.count / 2), speech.count - clip.count / 2), using: &rng)
-            return Self.overlay(speech: speech, voice: clip, start: start, snrDB: snrDB)
+            return Self.overlay(speech: speech, voice: clip.samples(), start: start, snrDB: snrDB)
         }
         let offset = Int.random(in: 0..<clip.count, using: &rng)
         let missing = level.voiced / powf(10.0, snrDB / 10.0) - level.floor
         if missing <= 0.0 {
             return speech
         }
-        return Self.add(speech: speech, noise: clip, offset: offset, power: missing)
+        return Self.add(speech: speech, segment: clip.wrapped(from: offset, count: speech.count), power: missing)
     }
 
     /// Mean energy of the voiced frames and of the quietest frames (the noise floor already present).
@@ -200,16 +355,13 @@ public final class NoiseBank: @unchecked Sendable {
         if noise.isEmpty || speech.isEmpty || power <= 0.0 {
             return speech
         }
-        var segment = [Float](repeating: 0.0, count: speech.count)
-        var j = offset % noise.count
-        var i = 0
-        while i < speech.count {
-            segment[i] = noise[j]
-            j += 1
-            if noise.count <= j {
-                j = 0
-            }
-            i += 1
+        return add(speech: speech, segment: NoiseClip(floats: noise).wrapped(from: offset, count: speech.count), power: power)
+    }
+
+    /// Adds `segment` (as long as the speech), scaled to mean energy `power` over the utterance.
+    static func add(speech: [Float], segment: [Float], power: Float) -> [Float] {
+        if segment.count != speech.count || speech.isEmpty || power <= 0.0 {
+            return speech
         }
         let noiseRMS = rms(segment)
         if noiseRMS <= 1e-6 {
@@ -217,7 +369,7 @@ public final class NoiseBank: @unchecked Sendable {
         }
         let gain = power.squareRoot() / noiseRMS
         var out = speech
-        i = 0
+        var i = 0
         while i < out.count {
             out[i] += segment[i] * gain
             i += 1

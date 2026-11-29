@@ -167,4 +167,49 @@ final class NoiseBankTests: XCTestCase {
             trial += 1
         }
     }
+
+    /// Writes a 16 kHz mono 16-bit WAV and returns its path.
+    private func writeWav(_ samples: [Int16]) throws -> String {
+        var bytes: [UInt8] = []
+        func u32(_ v: UInt32) { bytes += [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8(v >> 24)] }
+        func u16(_ v: UInt16) { bytes += [UInt8(v & 0xFF), UInt8(v >> 8)] }
+        bytes += Array("RIFF".utf8); u32(UInt32(36 + samples.count * 2)); bytes += Array("WAVE".utf8)
+        bytes += Array("fmt ".utf8); u32(16); u16(1); u16(1); u32(16000); u32(32000); u16(2); u16(16)
+        bytes += Array("data".utf8); u32(UInt32(samples.count * 2))
+        for s in samples { u16(UInt16(bitPattern: s)) }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("noiseclip_\(UUID().uuidString).wav")
+        try Data(bytes).write(to: url)
+        return url.path
+    }
+
+    /// A mapped clip reads the same samples as decoding the file, and a bank of mapped clips mixes exactly like one
+    /// holding the decoded samples.
+    func testMappedClipMatchesDecodedSamples() throws {
+        var samples = [Int16](repeating: 0, count: 5000)
+        var i = 0
+        while i < samples.count {
+            samples[i] = Int16((i * 7919) % 20000 - 10000)
+            i += 1
+        }
+        let path = try writeWav(samples)
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let mapped = try XCTUnwrap(NoiseClip(mappedWavAt: path))
+        let decoded = try XCTUnwrap(SpeechDataset.loadWavFile(path: path)).pcmData
+        XCTAssertEqual(mapped.count, decoded.count)
+        XCTAssertEqual(mapped.samples(), decoded)
+        XCTAssertEqual(mapped.wrapped(from: 4990, count: 30), NoiseClip(floats: decoded).wrapped(from: 4990, count: 30))
+        let speech = tone(count: 16000, amplitude: 0.2, period: 100) + [Float](repeating: 0.0, count: 8000)
+        let fromFile = NoiseBank(noiseClips: [mapped], probability: 1.0, recordedProbability: 1.0)
+        let inMemory = NoiseBank(clips: [decoded], probability: 1.0, recordedProbability: 1.0)
+        var rngA = SplitMix64(seed: 3)
+        var rngB = SplitMix64(seed: 3)
+        XCTAssertEqual(fromFile.mix(speech, using: &rngA), inMemory.mix(speech, using: &rngB))
+    }
+
+    func testMappingRejectsOtherFormats() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("noiseclip_\(UUID().uuidString).wav")
+        try Data(Array("not a wav file at all".utf8)).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertNil(NoiseClip(mappedWavAt: url.path))
+    }
 }
