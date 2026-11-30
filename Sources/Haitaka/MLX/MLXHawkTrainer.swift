@@ -22,7 +22,7 @@ public final class MLXHawkTrainer: @unchecked Sendable {
     /// grows without bound; a limit below one step's working set forces reallocation every step and slows training.
     /// Wider models get a proportionally smaller cache (down to `minCacheLimitBytes`) so cache plus activations fit.
     public static let cacheLimitBytes = 24 << 30
-    public static let minCacheLimitBytes = 16 << 30
+    public static let minCacheLimitBytes = 6 << 30
     /// Decoupled weight decay on the weight matrices (see `ArrayLRAdam.weightDecay`).
     public static let weightDecay: Float = 0.01
 
