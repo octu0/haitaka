@@ -13,6 +13,8 @@ public final class MLXHawkTrainer: @unchecked Sendable {
 
     /// Gradient norm of the most recent batch, before clipping.
     public private(set) var lastGradientNorm: Float = 0.0
+    /// With an RNN-T head, the CTC and RNN-T parts of the most recent loss (each at the loss scale, before weighting).
+    public private(set) var lastLossParts: [Float] = []
 
     /// Compiled training steps keyed by padded sequence length (frames rounded up to a multiple of 32).
     private var compiledSteps: [Int: ([MLXArray]) -> [MLXArray]] = [:]
@@ -25,6 +27,24 @@ public final class MLXHawkTrainer: @unchecked Sendable {
     public static let minCacheLimitBytes = 6 << 30
     /// Decoupled weight decay on the weight matrices (see `ArrayLRAdam.weightDecay`).
     public static let weightDecay: Float = 0.01
+    /// Intermediate CTC: layers whose residual stream is also read out and trained with CTC (shared readout).
+    /// Set before the first step; empty turns it off.
+    public var interCTCAfter: [Int] = []
+    /// Weight of the mean intermediate CTC loss; the final layer's CTC gets 1 minus this.
+    public static let interCTCWeight: Float = 0.3
+    /// CR-CTC: each utterance is seen as two views with different time and frequency masks, and the frame posteriors
+    /// of the two views are pulled together (symmetric KL against the other view held fixed). 0 turns it off.
+    public var consistencyWeight: Float = 0.0
+    /// Masks of a CR-CTC view: frequency masks over the mel channels (each also masks its delta) and time masks.
+    public static let freqMasks = 2
+    public static let freqMaskWidth = 15
+    /// One time mask per this many frames (1 s), each up to `timeMaskWidth` frames (200 ms).
+    public static let framesPerTimeMask = 25
+    public static let timeMaskWidth = 5
+    /// With an RNN-T head, the loss is this times the per-label RNN-T loss plus the rest times the CTC loss.
+    public static let transducerWeight: Float = 0.7
+    /// Label positions of the RNN-T lattice are padded to a multiple of this, so compiled steps are reused.
+    public static let transducerLabelStep = 16
 
     /// Adam updates since the moments were last zeroed; ArrayLRAdam has no bias correction, so it is applied
     /// to the learning rate here.
@@ -81,8 +101,34 @@ public final class MLXHawkTrainer: @unchecked Sendable {
         if validFeatures.isEmpty {
             return 0.0
         }
-        let (features, maxT) = padded(validFeatures)
-        let targets = MLXCTCLoss.ExtendedTargets(targetsBatch: validTargets, frameCounts: frameCounts, blankId: blankId)
+        let consistency = 0.0 < consistencyWeight
+        var viewFeatures = validFeatures
+        var viewTargets = validTargets
+        var viewCounts = frameCounts
+        if consistency {
+            viewFeatures += validFeatures
+            viewTargets += validTargets
+            viewCounts += frameCounts
+        }
+        let (features, maxT) = padded(viewFeatures)
+        let targets = MLXCTCLoss.ExtendedTargets(targetsBatch: viewTargets, frameCounts: viewCounts, blankId: blankId)
+        var maskArrays: [MLXArray] = []
+        if consistency {
+            maskArrays = viewMasks(frameCounts: viewCounts, maxT: maxT)
+        }
+        let transducerBase = 8 + maskArrays.count
+        let useTransducer = network.transducer.isEmpty != true
+        var transducerArrays: [MLXArray] = []
+        var labelPositions = 0
+        if useTransducer {
+            transducerArrays = transducerInputs(targets: viewTargets, blankId: blankId)
+            labelPositions = transducerArrays[1].dim(1)
+        }
+        let inputCount = transducerBase + transducerArrays.count
+        let interAfter = interCTCAfter
+        let consistencyW = consistencyWeight
+        let stack = StreamingFeatureFrontEnd.frameStack
+        let tap = StreamingFeatureFrontEnd.tapDim
 
         let lossFn = { (model: MLXHawkNetwork, arrays: [MLXArray]) -> [MLXArray] in
             let ext = MLXCTCLoss.ExtendedTargets(
@@ -94,37 +140,83 @@ public final class MLXHawkTrainer: @unchecked Sendable {
                 hasSecondFinal: arrays[6],
                 inputLengths: arrays[7]
             )
-            let perLabel = MLXCTCLoss.loss(logits: model(arrays[0], frameCounts: arrays[7]), targets: ext)
-            return [perLabel * MLXArray(self.meanLabelCount)]
+            var x = arrays[0]
+            if consistency {
+                let rows = x.dim(0)
+                let frames = x.dim(1)
+                x = (x.reshaped([rows, frames, stack, tap]) * arrays[9].reshaped([rows, 1, 1, tap])
+                     * arrays[8].reshaped([rows, frames, 1, 1])).reshaped([rows, frames, stack * tap])
+            }
+            let out = model.logitsWithIntermediate(x, frameCounts: arrays[7], intermediateAfter: interAfter)
+            var parts: [MLXArray] = []
+            var loss = MLXCTCLoss.loss(logits: out.logits, targets: ext)
+            if out.intermediate.isEmpty != true {
+                var interSum = MLXArray(Float(0.0))
+                for logits in out.intermediate {
+                    interSum = interSum + MLXCTCLoss.loss(logits: logits, targets: ext)
+                }
+                let w = MLXHawkTrainer.interCTCWeight
+                loss = loss * MLXArray(1.0 - w) + interSum * MLXArray(w / Float(out.intermediate.count))
+            }
+            if useTransducer {
+                let lattice = model.transducer[0].blankAndEmit(
+                    encoded: out.output, contexts: arrays[transducerBase], nextLabels: arrays[transducerBase + 1])
+                let labelCounts = arrays[transducerBase + 2]
+                let nll = MLXRNNTLoss.nll(blank: lattice.blank, emit: lattice.emit, frames: arrays[7], labels: labelCounts)
+                let perLabel = sum(nll) / sum(maximum(labelCounts, MLXArray(Int32(1)))).asType(.float32)
+                let w = MLXHawkTrainer.transducerWeight
+                parts = [stopGradient(loss), stopGradient(perLabel)]
+                loss = loss * MLXArray(1.0 - w) + perLabel * MLXArray(w)
+            }
+            if consistency {
+                let logProbs = logSoftmax(out.logits, axis: -1)
+                // Read from the shape, not captured: a compiled step is reused for batches with other row counts.
+                let half = logProbs.dim(0) / 2
+                let first = logProbs[0..<half]
+                let second = logProbs[half...]
+                let heldFirst = stopGradient(first)
+                let heldSecond = stopGradient(second)
+                let toFirst = sum(exp(heldSecond) * (heldSecond - first), axis: -1)
+                let toSecond = sum(exp(heldFirst) * (heldFirst - second), axis: -1)
+                let positions = MLXArray(0..<first.dim(1)).reshaped([1, first.dim(1)])
+                let valid = (positions .< arrays[7][0..<half].reshaped([-1, 1])).asType(.float32)
+                let labels = maximum(arrays[4][0..<half].asType(.float32) * MLXArray(Float(0.5)), MLXArray(Float(1.0)))
+                let kl = sum((toFirst + toSecond) * MLXArray(Float(0.5)) * valid) / maximum(sum(labels), MLXArray(Float(1.0)))
+                loss = loss + kl * MLXArray(consistencyW)
+            }
+            let scale = MLXArray(self.meanLabelCount)
+            return [loss * scale] + parts.map { $0 * scale }
         }
         let lg = valueAndGrad(model: network, lossFn)
         // The learning rate is passed as the last input so the compiled graph reads it as an argument, not a constant.
         func step(arrays: [MLXArray]) -> [MLXArray] {
-            let (lossValues, grads) = lg(self.network, Array(arrays[0..<8]))
+            let (lossValues, grads) = lg(self.network, Array(arrays[0..<inputCount]))
             let (clipped, norm) = clipGradNorm(gradients: grads, maxNorm: 5.0)
             let outer = self.optimizer.learningRate
-            self.optimizer.learningRate = arrays[8]
+            self.optimizer.learningRate = arrays[inputCount]
             self.optimizer.update(model: self.network, gradients: clipped)
             self.optimizer.learningRate = outer
             return lossValues + [norm]
         }
         var stepFn: ([MLXArray]) -> [MLXArray] = step
         if compiled {
-            switch compiledSteps[maxT] {
+            let key = maxT * 100_000 + labelPositions
+            switch compiledSteps[key] {
             case .some(let cached):
                 stepFn = cached
             case .none:
                 let fn = compile(inputs: [network, optimizer], outputs: [network, optimizer], step)
-                compiledSteps[maxT] = fn
+                compiledSteps[key] = fn
                 stepFn = fn
             }
         }
         adamSteps += 1
         let t = Float(adamSteps)
         let lr = optimizer.learningRate * ((1.0 - pow(optimizer.betas.1, t)).squareRoot() / (1.0 - pow(optimizer.betas.0, t)))
-        let lossValues = stepFn([features] + targets.toArrays() + [lr])
+        let lossValues = stepFn([features] + targets.toArrays() + maskArrays + transducerArrays + [lr])
         eval(network, optimizer, lossValues)
-        lastGradientNorm = lossValues[1].item(Float.self)
+        lastGradientNorm = lossValues[lossValues.count - 1].item(Float.self)
+        lastLossParts = lossValues[1 ..< (lossValues.count - 1)].map { $0.item(Float.self) }
         return lossValues[0].item(Float.self)
     }
 
@@ -204,6 +296,87 @@ public final class MLXHawkTrainer: @unchecked Sendable {
     }
 
     /// Stacks sequences into [B, T, inputDim], zero-padding T up to a multiple of 32 to limit distinct compiled shapes.
+    /// Random masks of the CR-CTC views: time masks [rows, maxT] and frequency masks [rows, tapDim] (1 keeps, 0 masks),
+    /// seeded by the step count so a run is reproducible.
+    /// RNN-T inputs: predictor contexts [B, U + 1, context] (the labels before each lattice row, blank-padded on the
+    /// left), next labels [B, U + 1] (y_{u+1}, blank past the end) and label counts [B]. U + 1 is padded up to a
+    /// multiple of `transducerLabelStep`.
+    private func transducerInputs(targets: [[Int]], blankId: Int) -> [MLXArray] {
+        let context = network.transducer[0].context
+        var longest = 0
+        for labels in targets {
+            longest = max(longest, labels.count)
+        }
+        let step = Self.transducerLabelStep
+        let positions = ((longest + 1 + step - 1) / step) * step
+        var contexts = [Int32](repeating: Int32(blankId), count: targets.count * positions * context)
+        var next = [Int32](repeating: Int32(blankId), count: targets.count * positions)
+        var b = 0
+        while b < targets.count {
+            let labels = targets[b]
+            var u = 0
+            while u <= labels.count {
+                var c = 0
+                while c < context {
+                    let k = u - context + c
+                    if 0 <= k {
+                        contexts[((b * positions + u) * context) + c] = Int32(labels[k])
+                    }
+                    c += 1
+                }
+                if u < labels.count {
+                    next[b * positions + u] = Int32(labels[u])
+                }
+                u += 1
+            }
+            b += 1
+        }
+        return [
+            MLXArray(contexts, [targets.count, positions, context]),
+            MLXArray(next, [targets.count, positions]),
+            MLXArray(targets.map { Int32($0.count) }),
+        ]
+    }
+
+    private func viewMasks(frameCounts: [Int], maxT: Int) -> [MLXArray] {
+        var rng = SplitMix64(seed: UInt64(adamSteps) &* 0x9E3779B97F4A7C15 &+ 17)
+        let rows = frameCounts.count
+        let tap = StreamingFeatureFrontEnd.tapDim
+        let mel = tap / 2
+        var time = [Float](repeating: 1.0, count: rows * maxT)
+        var freq = [Float](repeating: 1.0, count: rows * tap)
+        var r = 0
+        while r < rows {
+            var k = 0
+            while k < Self.freqMasks {
+                let width = Int.random(in: 0...Self.freqMaskWidth, using: &rng)
+                let start = Int.random(in: 0...(mel - width), using: &rng)
+                var c = start
+                while c < start + width {
+                    freq[r * tap + c] = 0.0
+                    freq[r * tap + mel + c] = 0.0
+                    c += 1
+                }
+                k += 1
+            }
+            let frames = frameCounts[r]
+            let masks = max(1, frames / Self.framesPerTimeMask)
+            k = 0
+            while k < masks {
+                let width = Int.random(in: 0...Self.timeMaskWidth, using: &rng)
+                let start = Int.random(in: 0...max(0, frames - width), using: &rng)
+                var t = start
+                while t < min(frames, start + width) {
+                    time[r * maxT + t] = 0.0
+                    t += 1
+                }
+                k += 1
+            }
+            r += 1
+        }
+        return [MLXArray(time, [rows, maxT]), MLXArray(freq, [rows, tap])]
+    }
+
     private func padded(_ batch: [[[Float]]]) -> (MLXArray, Int) {
         var maxT = 0
         for f in batch {

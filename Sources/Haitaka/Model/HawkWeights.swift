@@ -23,6 +23,47 @@ public enum HawkShape {
     public static let attentionKVHeads = 4
     /// Frames each query may look back over (2.56 s at 40 ms), the current frame included. Strictly causal.
     public static let attentionWindow = 64
+    /// Per-block windows in the order of `attentionAfter`; a block without an entry uses `attentionWindow`. The upper
+    /// block sees 5.12 s.
+    public static let attentionWindows: [Int] = [64, 128]
+    /// Previous labels seen by the stateless RNN-T predictor (blank stands in before the first label).
+    public static let transducerContext = 3
+    /// Width of the predictor embedding and of the joiner's hidden layer.
+    public static let transducerDim = 256
+}
+
+/// Stateless RNN-T head (Ghodsi et al. 2020): the predictor embeds the previous `context` labels and mixes them with
+/// a depthwise convolution and ReLU; the joiner adds the projected encoder and predictor vectors, applies tanh and
+/// reads out the vocabulary (blank included). The encoder vector is the normalized last-layer output the CTC readout sees.
+public struct HawkTransducerWeights: Sendable, Equatable {
+    public let context: Int
+    public let embedding: [Float]   // [outputDim, dim]
+    public let predConv: [Float]    // [context, dim]; the last row weights the most recent label
+    public let wEnc: [Float]        // [modelDim, dim]
+    public let bEnc: [Float]        // [dim]
+    public let wPred: [Float]       // [dim, dim]
+    public let wJoint: [Float]      // [dim, outputDim]
+    public let bJoint: [Float]      // [outputDim]
+
+    public init(context: Int, embedding: [Float], predConv: [Float], wEnc: [Float], bEnc: [Float], wPred: [Float],
+                wJoint: [Float], bJoint: [Float]) {
+        self.context = context
+        self.embedding = embedding
+        self.predConv = predConv
+        self.wEnc = wEnc
+        self.bEnc = bEnc
+        self.wPred = wPred
+        self.wJoint = wJoint
+        self.bJoint = bJoint
+    }
+
+    public var dim: Int {
+        return bEnc.count
+    }
+
+    public var parameterCount: Int {
+        return embedding.count + predConv.count + wEnc.count + bEnc.count + wPred.count + wJoint.count + bJoint.count
+    }
 }
 
 /// Weights of the Hawk acoustic model (the recurrent-only variant of Griffin, De et al. 2024).
@@ -58,6 +99,8 @@ public struct HawkWeights: Sendable, Equatable {
     public let wOut: [Float]         // [modelDim, outputDim]
     public let bOut: [Float]         // [outputDim]
     public let vocabularyCharacters: String?
+    /// RNN-T head trained jointly with the CTC readout; nil for CTC-only models.
+    public let transducer: HawkTransducerWeights?
 
     /// RG-LRU decay exponent c: a_t = σ(Λ)^(c·r_t).
     public static let decayExponent: Float = 8.0
@@ -84,9 +127,11 @@ public struct HawkWeights: Sendable, Equatable {
         vocabularyCharacters: String? = nil,
         attention: [HawkAttentionLayerWeights] = [],
         attentionHeads: Int = 0,
-        attentionWindow: Int = 0
+        attentionWindow: Int = 0,
+        transducer: HawkTransducerWeights? = nil
     ) {
         self.inputDim = inputDim
+        self.transducer = transducer
         self.attention = attention
         self.attentionHeads = attentionHeads
         self.attentionWindow = attentionWindow
@@ -147,6 +192,9 @@ public struct HawkWeights: Sendable, Equatable {
         }
         for block in attention {
             n += block.parameterCount
+        }
+        if let head = transducer {
+            n += head.parameterCount
         }
         return n
     }
@@ -218,6 +266,9 @@ public struct HawkWeights: Sendable, Equatable {
         for (j, block) in attention.enumerated() {
             let p = "attention.\(j)."
             metadata[p + "after"] = "\(block.after)"
+            if 0 < block.window {
+                metadata[p + "window"] = "\(block.window)"
+            }
             tensors += [
                 (p + "norm1", T(shape: [modelDim], values: block.norm1)),
                 (p + "wQ", T(shape: [modelDim, attentionHeads * attentionHeadDim], values: block.wQ)),
@@ -235,6 +286,19 @@ public struct HawkWeights: Sendable, Equatable {
             ("wOut", T(shape: [modelDim, outputDim], values: wOut)),
             ("bOut", T(shape: [outputDim], values: bOut)),
         ]
+        if let head = transducer {
+            let k = head.dim
+            metadata["transducer.context"] = "\(head.context)"
+            tensors += [
+                ("transducer.embedding", T(shape: [outputDim, k], values: head.embedding)),
+                ("transducer.predConv", T(shape: [head.context, k], values: head.predConv)),
+                ("transducer.wEnc", T(shape: [modelDim, k], values: head.wEnc)),
+                ("transducer.bEnc", T(shape: [k], values: head.bEnc)),
+                ("transducer.wPred", T(shape: [k, k], values: head.wPred)),
+                ("transducer.wJoint", T(shape: [k, outputDim], values: head.wJoint)),
+                ("transducer.bJoint", T(shape: [outputDim], values: head.bJoint)),
+            ]
+        }
         try SafeTensors.write(tensors, metadata: metadata, to: url)
     }
 
@@ -271,8 +335,17 @@ public struct HawkWeights: Sendable, Equatable {
             attention.append(HawkAttentionLayerWeights(
                 after: try size(p + "after"), norm1: try values(p + "norm1"), wQ: try values(p + "wQ"), wK: try values(p + "wK"),
                 wV: try values(p + "wV"), wO: try values(p + "wO"), norm2: try values(p + "norm2"),
-                wMLPGate: try values(p + "wMLPGate"), wMLPUp: try values(p + "wMLPUp"), wMLPDown: try values(p + "wMLPDown")))
+                wMLPGate: try values(p + "wMLPGate"), wMLPUp: try values(p + "wMLPUp"), wMLPDown: try values(p + "wMLPDown"),
+                window: Int(metadata[p + "window"] ?? "") ?? 0))
             j += 1
+        }
+        var transducer: HawkTransducerWeights? = nil
+        if metadata["transducer.context"] != nil {
+            let p = "transducer."
+            transducer = HawkTransducerWeights(
+                context: try size(p + "context"), embedding: try values(p + "embedding"), predConv: try values(p + "predConv"),
+                wEnc: try values(p + "wEnc"), bEnc: try values(p + "bEnc"), wPred: try values(p + "wPred"),
+                wJoint: try values(p + "wJoint"), bJoint: try values(p + "bJoint"))
         }
         return HawkWeights(
             inputDim: try size("inputDim"), modelDim: try size("modelDim"), rnnDim: try size("rnnDim"), mlpDim: try size("mlpDim"),
@@ -280,7 +353,8 @@ public struct HawkWeights: Sendable, Equatable {
             outputDim: try size("outputDim"), wIn: try values("wIn"), bIn: try values("bIn"), layers: layers,
             finalNorm: try values("finalNorm"), wOut: try values("wOut"), bOut: try values("bOut"),
             vocabularyCharacters: metadata["vocabularyCharacters"], attention: attention,
-            attentionHeads: try size("attentionHeads"), attentionWindow: try size("attentionWindow"))
+            attentionHeads: try size("attentionHeads"), attentionWindow: try size("attentionWindow"),
+            transducer: transducer)
     }
 }
 
@@ -344,10 +418,13 @@ public struct HawkAttentionLayerWeights: Sendable, Equatable {
     public let wMLPGate: [Float]    // [modelDim, mlpDim]
     public let wMLPUp: [Float]      // [modelDim, mlpDim]
     public let wMLPDown: [Float]    // [mlpDim, modelDim]
+    /// Frames this block looks back over; 0 uses the network's `attentionWindow`.
+    public let window: Int
 
     public init(after: Int, norm1: [Float], wQ: [Float], wK: [Float], wV: [Float], wO: [Float],
-                norm2: [Float], wMLPGate: [Float], wMLPUp: [Float], wMLPDown: [Float]) {
+                norm2: [Float], wMLPGate: [Float], wMLPUp: [Float], wMLPDown: [Float], window: Int = 0) {
         self.after = after
+        self.window = window
         self.norm1 = norm1
         self.wQ = wQ
         self.wK = wK

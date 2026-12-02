@@ -27,6 +27,8 @@ public final class HawkNetwork: @unchecked Sendable {
         public var attentionValues: [[Float]]
         /// Per attention block, the absolute position of the next frame.
         public var attentionPosition: [Int]
+        /// Normalized last-layer output of the frames returned so far, [frames, modelDim], kept for the RNN-T head.
+        public var encoded: [Float] = []
 
         init(weights: HawkWeights) {
             memory = [[Float]](repeating: [Float](repeating: 0.0, count: weights.rnnDim), count: weights.numLayers)
@@ -61,6 +63,21 @@ public final class HawkNetwork: @unchecked Sendable {
 
     /// Log-probabilities [T][outputDim] for a whole utterance.
     public func logProbs(features: [[Float]], chunkFrames: Int = 128) -> [[Float]] {
+        return run(features: features, chunkFrames: chunkFrames).logProbs
+    }
+
+    /// Kana ids of a whole utterance: greedy RNN-T decoding when the weights have a transducer head, otherwise nil.
+    /// Frames whose CTC blank probability is at least `TransducerDecoder.skipBlankProbability` are skipped.
+    public func transducerLabels(features: [[Float]], chunkFrames: Int = 128) -> [Int]? {
+        guard let head = weights.transducer else {
+            return nil
+        }
+        let result = run(features: features, chunkFrames: chunkFrames)
+        return TransducerDecoder(head: head, modelDim: weights.modelDim, outputDim: weights.outputDim)
+            .greedy(encoded: result.encoded, ctcLogProbs: result.logProbs)
+    }
+
+    private func run(features: [[Float]], chunkFrames: Int) -> (logProbs: [[Float]], encoded: [Float]) {
         let state = makeState()
         var result: [[Float]] = []
         result.reserveCapacity(features.count)
@@ -71,7 +88,7 @@ public final class HawkNetwork: @unchecked Sendable {
             t0 = t1
         }
         result += finish(state: state)
-        return result
+        return (result, state.encoded)
     }
 
     /// Feeds feature frames and returns log-probabilities for the frames whose right context is complete.
@@ -108,7 +125,7 @@ public final class HawkNetwork: @unchecked Sendable {
             x = attendAfter(layer: l, input: x, state: state)
             l += 1
         }
-        return logSoftmaxRows(readout(x))
+        return logSoftmaxRows(readout(x, state: state))
     }
 
     private func forward(chunk: [Float], frames: Int, state: State) -> [Float] {
@@ -132,7 +149,7 @@ public final class HawkNetwork: @unchecked Sendable {
             x = attendAfter(layer: l, input: x, state: state)
             l += 1
         }
-        return readout(x)
+        return readout(x, state: state)
     }
 
     /// Runs the attention blocks that follow recurrent layer `l` on its output frames.
@@ -165,6 +182,10 @@ public final class HawkNetwork: @unchecked Sendable {
             return input
         }
         let aw = w.attention[b]
+        var span = w.attentionWindow
+        if 0 < aw.window {
+            span = aw.window
+        }
         var x = input
         var normed = [Float](repeating: 0.0, count: rows * d)
         Self.rmsNorm(x, aw.norm1, &normed, frames: rows, width: d)
@@ -215,7 +236,7 @@ public final class HawkNetwork: @unchecked Sendable {
         let cacheStart = start - cachedRows
         let scale = 1.0 / sqrtf(Float(hd))
         var out = [Float](repeating: 0.0, count: rows * heads * hd)
-        var scores = [Float](repeating: 0.0, count: heads * w.attentionWindow)
+        var scores = [Float](repeating: 0.0, count: heads * span)
         q.withUnsafeBufferPointer { qp in
         keys.withUnsafeBufferPointer { kp in
         values.withUnsafeBufferPointer { vp in
@@ -224,7 +245,7 @@ public final class HawkNetwork: @unchecked Sendable {
             var t = 0
             while t < rows {
                 let position = start + t
-                let first = max(0, max(cacheStart, position - w.attentionWindow + 1))
+                let first = max(0, max(cacheStart, position - span + 1))
                 let count = position - first + 1
                 let window = first - cacheStart
                 // scores [group, count] = Q_t [group, hd] · K_window,g^T for each key/value head g
@@ -263,7 +284,7 @@ public final class HawkNetwork: @unchecked Sendable {
                 t += 1
             }
         }}}}}
-        let keep = min(w.attentionWindow - 1, cachedRows + rows)
+        let keep = min(span - 1, cachedRows + rows)
         state.attentionKeys[b] = Array(keys[((cachedRows + rows - keep) * kvWidth)...])
         state.attentionValues[b] = Array(values[((cachedRows + rows - keep) * kvWidth)...])
         state.attentionPosition[b] = start + rows
@@ -371,7 +392,7 @@ public final class HawkNetwork: @unchecked Sendable {
     }
 
     /// Final RMSNorm and output projection: [rows, modelDim] → logits [rows, outputDim].
-    private func readout(_ x: [Float]) -> [Float] {
+    private func readout(_ x: [Float], state: State) -> [Float] {
         let w = weights
         let d = w.modelDim
         let frames = x.count / d
@@ -380,6 +401,9 @@ public final class HawkNetwork: @unchecked Sendable {
         }
         var normed = [Float](repeating: 0.0, count: frames * d)
         Self.rmsNorm(x, w.finalNorm, &normed, frames: frames, width: d)
+        if w.transducer != nil {
+            state.encoded += normed
+        }
         var logits = [Float](repeating: 0.0, count: frames * w.outputDim)
         var f = 0
         while f < frames {

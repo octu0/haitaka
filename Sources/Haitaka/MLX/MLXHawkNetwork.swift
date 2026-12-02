@@ -544,6 +544,8 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
     public var finalNorm: MLXArray
     public var wOut: MLXArray
     public var bOut: MLXArray
+    /// RNN-T head trained jointly with the CTC readout (empty for CTC-only models).
+    public var transducer: [MLXTransducerHead]
 
     public init(
         inputDim: Int,
@@ -558,7 +560,9 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
         attentionAfter: [Int] = [],
         attentionHeads: Int = HawkShape.attentionHeads,
         attentionKVHeads: Int = HawkShape.attentionKVHeads,
-        attentionWindow: Int = HawkShape.attentionWindow
+        attentionWindow: Int = HawkShape.attentionWindow,
+        attentionWindows: [Int] = HawkShape.attentionWindows,
+        transducer: Bool = false
     ) {
         self.inputDim = inputDim
         self.attentionHeads = attentionAfter.isEmpty ? 0 : attentionHeads
@@ -583,19 +587,27 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
         }
         self.layers = built
         let blockScale = 1.0 / sqrt(Float(2 * (numLayers + attentionAfter.count)))
-        self.attention = attentionAfter.sorted().map { after in
-            MLXHawkAttentionLayer(after: after, modelDim: modelDim, mlpDim: mlpDim, heads: attentionHeads, kvHeads: attentionKVHeads,
-                                  window: attentionWindow, residualScale: blockScale)
+        self.attention = attentionAfter.sorted().enumerated().map { i, after in
+            var window = attentionWindow
+            if i < attentionWindows.count && 0 < attentionWindows[i] {
+                window = attentionWindows[i]
+            }
+            return MLXHawkAttentionLayer(after: after, modelDim: modelDim, mlpDim: mlpDim, heads: attentionHeads, kvHeads: attentionKVHeads,
+                                         window: window, residualScale: blockScale)
         }
         self.finalNorm = MLXArray.ones([modelDim])
         let outBound = sqrt(3.0 / Float(modelDim))
         self.wOut = MLXRandom.uniform(low: -outBound, high: outBound, [modelDim, outputDim])
         self.bOut = MLXArray.zeros([outputDim])
+        self.transducer = []
+        if transducer {
+            self.transducer = [MLXTransducerHead(modelDim: modelDim, outputDim: outputDim)]
+        }
         super.init()
     }
 
     /// Network with the default shape (`HawkShape`) on the standard feature input.
-    public convenience init(outputDim: Int) {
+    public convenience init(outputDim: Int, transducer: Bool = false) {
         self.init(
             inputDim: StreamingFeatureFrontEnd.inputDim,
             modelDim: HawkShape.modelDim,
@@ -606,7 +618,8 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
             convRight: HawkShape.convRight,
             numLayers: HawkShape.numLayers,
             outputDim: outputDim,
-            attentionAfter: HawkShape.attentionAfter
+            attentionAfter: HawkShape.attentionAfter,
+            transducer: transducer
         )
     }
 
@@ -624,7 +637,9 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
             attentionAfter: weights.attention.map { $0.after },
             attentionHeads: max(1, weights.attentionHeads),
             attentionKVHeads: max(1, weights.attentionKVHeads),
-            attentionWindow: max(1, weights.attentionWindow)
+            attentionWindow: max(1, weights.attentionWindow),
+            attentionWindows: weights.attention.map { $0.window },
+            transducer: weights.transducer != nil
         )
         importWeights(from: weights)
     }
@@ -643,6 +658,33 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
     public func encoded(_ features: MLXArray, frameCounts: MLXArray? = nil) -> (output: MLXArray, logits: MLXArray) {
         let normed = hawkRMSNorm(hidden(features, frameCounts: frameCounts, layerCount: layers.count), finalNorm)
         return (normed, matmul(normed, wOut) + bOut)
+    }
+
+    /// Logits of the last layer with the normalized output they are read from, and for each index in
+    /// `intermediateAfter` the logits read out (same final norm and readout) from the residual stream after that layer
+    /// and its attention blocks, for intermediate CTC.
+    public func logitsWithIntermediate(_ features: MLXArray, frameCounts: MLXArray? = nil, intermediateAfter: [Int])
+        -> (output: MLXArray, logits: MLXArray, intermediate: [MLXArray]) {
+        var x = matmul(features, wIn) + bIn
+        var frameMask: MLXArray? = nil
+        if let counts = frameCounts, 0 < convRight {
+            let positions = MLXArray(0..<features.shape[1]).reshaped([1, features.shape[1], 1])
+            frameMask = (positions .< counts.reshaped([-1, 1, 1])).asType(.float32)
+        }
+        var intermediate: [MLXArray] = []
+        var l = 0
+        while l < layers.count {
+            x = layers[l](x, frameMask: frameMask)
+            for block in attention where block.after == l {
+                x = block(x)
+            }
+            if intermediateAfter.contains(l) {
+                intermediate.append(matmul(hawkRMSNorm(x, finalNorm), wOut) + bOut)
+            }
+            l += 1
+        }
+        let normed = hawkRMSNorm(x, finalNorm)
+        return (normed, matmul(normed, wOut) + bOut, intermediate)
     }
 
     /// Residual stream [B, T, modelDim] after the first `layerCount` layers.
@@ -689,6 +731,17 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
         if readout {
             items.append(("wOut", MLXArray(w.wOut, [d, w.outputDim])))
             items.append(("bOut", MLXArray(w.bOut, [w.outputDim])))
+            if let head = w.transducer, transducer.isEmpty != true {
+                let k = head.dim
+                let p = "transducer.0."
+                items.append((p + "embedding", MLXArray(head.embedding, [w.outputDim, k])))
+                items.append((p + "predConv", MLXArray(head.predConv, [head.context, k])))
+                items.append((p + "wEnc", MLXArray(head.wEnc, [d, k])))
+                items.append((p + "bEnc", MLXArray(head.bEnc, [k])))
+                items.append((p + "wPred", MLXArray(head.wPred, [k, k])))
+                items.append((p + "wJoint", MLXArray(head.wJoint, [k, w.outputDim])))
+                items.append((p + "bJoint", MLXArray(head.bJoint, [w.outputDim])))
+            }
         }
         var l = 0
         while l < min(layers.count, w.layers.count) {
@@ -765,11 +818,18 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
                 HawkAttentionLayerWeights(
                     after: a.after, norm1: values(a.norm1), wQ: values(a.wQ), wK: values(a.wK), wV: values(a.wV),
                     wO: values(a.wO), norm2: values(a.norm2), wMLPGate: values(a.wMLPGate), wMLPUp: values(a.wMLPUp),
-                    wMLPDown: values(a.wMLPDown)
+                    wMLPDown: values(a.wMLPDown), window: a.window
                 )
             },
             attentionHeads: attentionHeads,
-            attentionWindow: attentionWindow
+            attentionWindow: attentionWindow,
+            transducer: transducer.first.map { head in
+                HawkTransducerWeights(
+                    context: head.context, embedding: values(head.embedding), predConv: values(head.predConv),
+                    wEnc: values(head.wEnc), bEnc: values(head.bEnc), wPred: values(head.wPred),
+                    wJoint: values(head.wJoint), bJoint: values(head.bJoint)
+                )
+            }
         )
     }
 }

@@ -64,12 +64,12 @@ final class HawkTests: XCTestCase {
         let weight = MLXRandom.normal([3, 41, 10])
         assertClose(MLXLinearScan.scan(a, x), sequentialScan(a, x), 1e-4)
 
-        let kernelGrad = grad({ (arrays: [MLXArray]) -> MLXArray in
-            sum(MLXLinearScan.scan(arrays[0], arrays[1]) * weight)
-        })([a, x])
-        let referenceGrad = grad({ (arrays: [MLXArray]) -> MLXArray in
-            sum(self.sequentialScan(arrays[0], arrays[1]) * weight)
-        })([a, x])
+        let kernelGrad = grad({ (arrays: [MLXArray]) -> [MLXArray] in
+            [sum(MLXLinearScan.scan(arrays[0], arrays[1]) * weight)]
+        }, argumentNumbers: [0, 1])([a, x])
+        let referenceGrad = grad({ (arrays: [MLXArray]) -> [MLXArray] in
+            [sum(self.sequentialScan(arrays[0], arrays[1]) * weight)]
+        }, argumentNumbers: [0, 1])([a, x])
         assertClose(kernelGrad[0], referenceGrad[0], 1e-3)
         assertClose(kernelGrad[1], referenceGrad[1], 1e-3)
     }
@@ -179,6 +179,26 @@ final class HawkTests: XCTestCase {
         }
     }
 
+    /// Blocks with their own windows: the CPU path with cached keys follows each block's window, and the windows
+    /// survive a save and load.
+    func testForwardMatchesWithPerBlockWindows() throws {
+        let net = MLXHawkNetwork(inputDim: 12, modelDim: 16, rnnDim: 24, mlpDim: 32, heads: 3, convWidth: 4, convRight: 1,
+                                 numLayers: 2, outputDim: 7, attentionAfter: [0, 1], attentionHeads: 4,
+                                 attentionKVHeads: 2, attentionWindow: 9, attentionWindows: [4, 13])
+        let frames = 37
+        let features = makeFeatures(frames: frames, dim: 12)
+        let logits = net(MLXArray(features.flatMap { $0 }, [1, frames, 12]))
+        let expected = logits - logSumExp(logits, axis: -1, keepDims: true)
+        let weights = net.exportWeights()
+        XCTAssertEqual(weights.attention.map { $0.window }, [4, 13])
+        let got = HawkNetwork(weights: weights).logProbs(features: features, chunkFrames: 5)
+        assertClose(MLXArray(got.flatMap { $0 }, [1, frames, 7]), expected, 2e-4)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("hawk_windows_\(UUID().uuidString).safetensors")
+        try weights.save(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertEqual(try HawkWeights.load(from: url).attention.map { $0.window }, [4, 13])
+    }
+
     /// In a padded batch, frames past a sequence's length enter the lookahead convolution as zeros, as in the CPU flush.
     func testFrameCountsMaskMatchesSingleSequence() {
         let net = smallNetwork(convRight: 2)
@@ -221,6 +241,103 @@ final class HawkTests: XCTestCase {
         eval(g)
         XCTAssertFalse(any(isNaN(g) .|| isInf(g)).item(Bool.self))
         XCTAssertLessThan(abs(g).max().item(Float.self), 1e6)
+    }
+
+    /// Intermediate CTC and CR-CTC train without errors and still reduce the loss.
+    func testInterCTCAndConsistencyTrainingReducesLoss() {
+        let net = MLXHawkNetwork(inputDim: StreamingFeatureFrontEnd.inputDim, modelDim: 16, rnnDim: 24, mlpDim: 32, heads: 3,
+                                 convWidth: 4, convRight: 1, numLayers: 2, outputDim: 7, attentionAfter: [0], attentionHeads: 4,
+                                 attentionKVHeads: 2, attentionWindow: 9)
+        let trainer = MLXHawkTrainer(network: net, learningRate: 0.01)
+        trainer.interCTCAfter = [0]
+        trainer.consistencyWeight = 0.2
+        let batch: [[[Float]]] = [makeFeatures(frames: 30, dim: StreamingFeatureFrontEnd.inputDim),
+                                  makeFeatures(frames: 26, dim: StreamingFeatureFrontEnd.inputDim, phase: 5)]
+        let targets: [[Int]] = [[1, 2, 3, 2], [4, 5, 6]]
+        let first = trainer.trainBatchCTC(featuresBatch: batch, targetsBatch: targets)
+        var last = first
+        var step = 0
+        while step < 40 {
+            last = trainer.trainBatchCTC(featuresBatch: batch, targetsBatch: targets)
+            step += 1
+        }
+        XCTAssertTrue(first.isFinite && last.isFinite)
+        XCTAssertLessThan(last, first)
+        // Same padded length with another row count reuses the compiled step.
+        let wider = trainer.trainBatchCTC(featuresBatch: batch + [makeFeatures(frames: 18, dim: StreamingFeatureFrontEnd.inputDim, phase: 3)],
+                                          targetsBatch: targets + [[1, 2]])
+        XCTAssertTrue(wider.isFinite)
+    }
+
+    /// Joint CTC + RNN-T training lowers the loss (an empty target included), and the head survives export,
+    /// safetensors and import.
+    func testTransducerTrainingReducesLossAndRoundTrips() throws {
+        let net = MLXHawkNetwork(inputDim: 12, modelDim: 16, rnnDim: 24, mlpDim: 32, heads: 3, convWidth: 4, convRight: 1,
+                                 numLayers: 2, outputDim: 7, transducer: true)
+        let trainer = MLXHawkTrainer(network: net, learningRate: 0.01)
+        let batch: [[[Float]]] = [makeFeatures(frames: 24, dim: 12), makeFeatures(frames: 20, dim: 12, phase: 5),
+                                  makeFeatures(frames: 9, dim: 12, phase: 2)]
+        let targets: [[Int]] = [[1, 2, 3, 2], [4, 5, 6], []]
+        let first = trainer.trainBatchCTC(featuresBatch: batch, targetsBatch: targets)
+        var last = first
+        var step = 0
+        while step < 40 {
+            last = trainer.trainBatchCTC(featuresBatch: batch, targetsBatch: targets)
+            step += 1
+        }
+        XCTAssertTrue(first.isFinite && last.isFinite)
+        XCTAssertLessThan(last, first * 0.5)
+
+        let exported = net.exportWeights()
+        XCTAssertNotNil(exported.transducer)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("transducer-\(UUID().uuidString).safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try exported.save(to: url)
+        let loaded = try HawkWeights.load(from: url)
+        XCTAssertEqual(loaded, exported)
+        XCTAssertEqual(MLXHawkNetwork(weights: loaded).exportWeights(), exported)
+        XCTAssertNotNil(HawkNetwork(weights: loaded).transducerLabels(features: makeFeatures(frames: 24, dim: 12)))
+    }
+
+    /// The CPU predictor and joiner give the MLX head's blank and next-label log-probabilities.
+    func testTransducerCPUJoinerMatchesMLX() {
+        let net = MLXHawkNetwork(inputDim: 12, modelDim: 16, rnnDim: 24, mlpDim: 32, heads: 3, convWidth: 4, convRight: 0,
+                                 numLayers: 1, outputDim: 7, transducer: true)
+        let head = net.transducer[0]
+        let frames = 5
+        let encoded = MLXRandom.normal([1, frames, 16])
+        let contextRows: [[Int]] = [[0, 0, 0], [0, 0, 3], [0, 3, 1], [3, 1, 6]]
+        let nextLabels = [3, 1, 6, 0]
+        let lattice = head.blankAndEmit(encoded: encoded,
+                                        contexts: MLXArray(contextRows.flatMap { $0.map { Int32($0) } }, [1, 4, 3]),
+                                        nextLabels: MLXArray(nextLabels.map { Int32($0) }, [1, 4]))
+        let blank = lattice.blank.asArray(Float.self)
+        let emit = lattice.emit.asArray(Float.self)
+        let weights = net.exportWeights().transducer!
+        let decoder = TransducerDecoder(head: weights, modelDim: 16, outputDim: 7)
+        let rows = encoded.asArray(Float.self)
+        var t = 0
+        while t < frames {
+            var enc = weights.bEnc
+            HawkNetwork.gemm(Array(rows[(t * 16) ..< ((t + 1) * 16)]), weights.wEnc, &enc, m: 1, n: weights.dim, k: 16, beta: 1.0)
+            var u = 0
+            while u < contextRows.count {
+                let logProbs = decoder.joint(enc: enc, pred: decoder.predicted(context: contextRows[u]))
+                XCTAssertEqual(logProbs[0], blank[t * 4 + u], accuracy: 1e-4)
+                XCTAssertEqual(logProbs[nextLabels[u]], emit[t * 4 + u], accuracy: 1e-4)
+                u += 1
+            }
+            t += 1
+        }
+    }
+
+    /// The intermediate readout of the last layer is the final logits.
+    func testIntermediateReadoutOfLastLayerIsTheOutput() {
+        let net = smallNetwork()
+        let x = MLXArray(makeFeatures(frames: 12, dim: 12).flatMap { $0 }, [1, 12, 12])
+        let out = net.logitsWithIntermediate(x, intermediateAfter: [net.layers.count - 1])
+        assertClose(out.intermediate[0], out.logits, 1e-6)
+        assertClose(out.logits, net(x), 1e-5)
     }
 
     func testCTCTrainingReducesLoss() {
