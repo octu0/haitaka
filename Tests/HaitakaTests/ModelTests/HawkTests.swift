@@ -296,39 +296,30 @@ final class HawkTests: XCTestCase {
         let loaded = try HawkWeights.load(from: url)
         XCTAssertEqual(loaded, exported)
         XCTAssertEqual(MLXHawkNetwork(weights: loaded).exportWeights(), exported)
-        XCTAssertNotNil(HawkNetwork(weights: loaded).transducerLabels(features: makeFeatures(frames: 24, dim: 12)))
+        // CPU inference reads the CTC readout and ignores the head.
+        XCTAssertEqual(HawkNetwork(weights: loaded).logProbs(features: makeFeatures(frames: 24, dim: 12)).count, 24)
     }
 
-    /// The CPU predictor and joiner give the MLX head's blank and next-label log-probabilities.
-    func testTransducerCPUJoinerMatchesMLX() {
-        let net = MLXHawkNetwork(inputDim: 12, modelDim: 16, rnnDim: 24, mlpDim: 32, heads: 3, convWidth: 4, convRight: 0,
-                                 numLayers: 1, outputDim: 7, transducer: true)
-        let head = net.transducer[0]
-        let frames = 5
-        let encoded = MLXRandom.normal([1, frames, 16])
-        let contextRows: [[Int]] = [[0, 0, 0], [0, 0, 3], [0, 3, 1], [3, 1, 6]]
-        let nextLabels = [3, 1, 6, 0]
-        let lattice = head.blankAndEmit(encoded: encoded,
-                                        contexts: MLXArray(contextRows.flatMap { $0.map { Int32($0) } }, [1, 4, 3]),
-                                        nextLabels: MLXArray(nextLabels.map { Int32($0) }, [1, 4]))
-        let blank = lattice.blank.asArray(Float.self)
-        let emit = lattice.emit.asArray(Float.self)
-        let weights = net.exportWeights().transducer!
-        let decoder = TransducerDecoder(head: weights, modelDim: 16, outputDim: 7)
-        let rows = encoded.asArray(Float.self)
-        var t = 0
-        while t < frames {
-            var enc = weights.bEnc
-            HawkNetwork.gemm(Array(rows[(t * 16) ..< ((t + 1) * 16)]), weights.wEnc, &enc, m: 1, n: weights.dim, k: 16, beta: 1.0)
-            var u = 0
-            while u < contextRows.count {
-                let logProbs = decoder.joint(enc: enc, pred: decoder.predicted(context: contextRows[u]))
-                XCTAssertEqual(logProbs[0], blank[t * 4 + u], accuracy: 1e-4)
-                XCTAssertEqual(logProbs[nextLabels[u]], emit[t * 4 + u], accuracy: 1e-4)
-                u += 1
-            }
-            t += 1
+    /// RNN-T together with CR-CTC (both views also train the transducer) lowers the loss and reports both parts.
+    func testTransducerWithConsistencyTrainingReducesLoss() {
+        let net = MLXHawkNetwork(inputDim: StreamingFeatureFrontEnd.inputDim, modelDim: 16, rnnDim: 24, mlpDim: 32, heads: 3,
+                                 convWidth: 4, convRight: 1, numLayers: 2, outputDim: 7, attentionAfter: [0], attentionHeads: 4,
+                                 attentionKVHeads: 2, attentionWindow: 9, transducer: true)
+        let trainer = MLXHawkTrainer(network: net, learningRate: 0.01)
+        trainer.consistencyWeight = 0.2
+        let batch: [[[Float]]] = [makeFeatures(frames: 30, dim: StreamingFeatureFrontEnd.inputDim),
+                                  makeFeatures(frames: 26, dim: StreamingFeatureFrontEnd.inputDim, phase: 5)]
+        let targets: [[Int]] = [[1, 2, 3, 2], [4, 5, 6]]
+        let first = trainer.trainBatchCTC(featuresBatch: batch, targetsBatch: targets)
+        var last = first
+        var step = 0
+        while step < 40 {
+            last = trainer.trainBatchCTC(featuresBatch: batch, targetsBatch: targets)
+            step += 1
         }
+        XCTAssertTrue(first.isFinite && last.isFinite)
+        XCTAssertLessThan(last, first)
+        XCTAssertEqual(trainer.lastLossParts.count, 2)
     }
 
     /// The intermediate readout of the last layer is the final logits.

@@ -99,7 +99,7 @@ public struct HawkWeights: Sendable, Equatable {
     public let wOut: [Float]         // [modelDim, outputDim]
     public let bOut: [Float]         // [outputDim]
     public let vocabularyCharacters: String?
-    /// RNN-T head trained jointly with the CTC readout; nil for CTC-only models.
+    /// RNN-T head of the training-only auxiliary loss, saved so training can continue; inference ignores it.
     public let transducer: HawkTransducerWeights?
 
     /// RG-LRU decay exponent c: a_t = σ(Λ)^(c·r_t).

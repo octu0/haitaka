@@ -50,7 +50,10 @@ public final class MLXTransducerHead: Module, @unchecked Sendable {
 
 /// The joiner tanh(enc_t + pred_u) · W + b reduced to blank and next-label log-probabilities, computed over chunks of
 /// frames. The [B, T, U + 1, dim] hidden layer and the vocabulary logits exist one chunk at a time, in the forward pass
-/// and again (recomputed) in the backward pass, so memory grows with the chunk rather than with T.
+/// and again (recomputed) in the backward pass, so memory grows with the chunk rather than with T. Each chunk's
+/// results are packed into one small array, so its large intermediates have a single consumer and are released before
+/// the next chunk runs, and each chunk's input carries a zero taken from the previous chunk's result, so chunks run
+/// one after another instead of concurrently (otherwise the evaluation keeps many chunks alive at once).
 public enum MLXTransducerJoiner {
     public static let chunkFrames = 32
 
@@ -77,14 +80,18 @@ public enum MLXTransducerJoiner {
     /// Outputs: blank and next-label log-probabilities, each [B, T, U + 1].
     nonisolated(unsafe) static let function = CustomFunction {
         Forward { inputs in
-            var blanks: [MLXArray] = []
-            var emits: [MLXArray] = []
+            var pairs: [MLXArray] = []
+            var previous = MLXArray(Float(0.0))
             for (t0, t1) in bounds(inputs[0].dim(1)) {
-                let c = chunk(inputs[0][0..., t0 ..< t1], inputs[1], inputs[2], inputs[3], inputs[4])
-                blanks.append(c.logits[.ellipsis, 0] - c.normalizer)
-                emits.append(takeAlong(c.logits, c.index.expandedDimensions(axis: -1), axis: -1).squeezed(axis: -1) - c.normalizer)
+                let c = chunk(inputs[0][0..., t0 ..< t1] + previous, inputs[1], inputs[2], inputs[3], inputs[4])
+                let blank = c.logits[.ellipsis, 0] - c.normalizer
+                let emit = takeAlong(c.logits, c.index.expandedDimensions(axis: -1), axis: -1).squeezed(axis: -1) - c.normalizer
+                let pair = stacked([blank, emit], axis: 0)
+                pairs.append(pair)
+                previous = pair[0, 0, 0, 0] * 0.0
             }
-            return [concatenated(blanks, axis: 1), concatenated(emits, axis: 1)]
+            let both = concatenated(pairs, axis: 2)
+            return [both[0], both[1]]
         }
         VJP { primals, cotangents in
             let enc = primals[0]
@@ -92,26 +99,38 @@ public enum MLXTransducerJoiner {
             let w = primals[2]
             let bias = primals[3]
             let labels = primals[4]
+            let batch = enc.dim(0)
+            let positions = pred.dim(1)
+            let dim = w.dim(0)
             let vocab = w.dim(1)
             let vocabIds = MLXArray(0 ..< vocab).reshaped([1, 1, 1, vocab])
             let isBlank = (vocabIds .== MLXArray(Int32(0))).asType(.float32)
+            let predSize = batch * positions * dim
             var gradEnc: [MLXArray] = []
             var gradPred = MLXArray.zeros(like: pred)
             var gradW = MLXArray.zeros(like: w)
             var gradBias = MLXArray.zeros(like: bias)
+            var previous = MLXArray(Float(0.0))
             for (t0, t1) in bounds(enc.dim(1)) {
-                let c = chunk(enc[0..., t0 ..< t1], pred, w, bias, labels)
+                let c = chunk(enc[0..., t0 ..< t1] + previous, pred, w, bias, labels)
                 let gBlank = cotangents[0][0..., t0 ..< t1].expandedDimensions(axis: -1)
                 let gEmit = cotangents[1][0..., t0 ..< t1].expandedDimensions(axis: -1)
                 let probs = exp(c.logits - c.normalizer.expandedDimensions(axis: -1))
                 let isNext = (vocabIds .== c.index.expandedDimensions(axis: -1)).asType(.float32)
                 let gLogits = gBlank * isBlank + gEmit * isNext - (gBlank + gEmit) * probs
-                let dim = c.hidden.dim(-1)
-                gradW = gradW + matmul(c.hidden.reshaped([-1, dim]).transposed(), gLogits.reshaped([-1, vocab]))
-                gradBias = gradBias + gLogits.sum(axes: [0, 1, 2])
                 let gPre = matmul(gLogits, w.transposed()) * (1.0 - c.hidden * c.hidden)
-                gradEnc.append(gPre.sum(axis: 2))
-                gradPred = gradPred + gPre.sum(axis: 1)
+                let packed = concatenated([
+                    gPre.sum(axis: 2).reshaped([-1]),
+                    gPre.sum(axis: 1).reshaped([-1]),
+                    matmul(c.hidden.reshaped([-1, dim]).transposed(), gLogits.reshaped([-1, vocab])).reshaped([-1]),
+                    gLogits.sum(axes: [0, 1, 2]),
+                ])
+                previous = packed[0] * 0.0
+                let encSize = batch * (t1 - t0) * dim
+                gradEnc.append(packed[0 ..< encSize].reshaped([batch, t1 - t0, dim]))
+                gradPred = gradPred + packed[encSize ..< (encSize + predSize)].reshaped([batch, positions, dim])
+                gradW = gradW + packed[(encSize + predSize) ..< (encSize + predSize + dim * vocab)].reshaped([dim, vocab])
+                gradBias = gradBias + packed[(encSize + predSize + dim * vocab)...]
             }
             return [concatenated(gradEnc, axis: 1), gradPred, gradW, gradBias, MLXArray.zeros(like: labels)]
         }

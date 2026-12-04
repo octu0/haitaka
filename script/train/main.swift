@@ -38,7 +38,7 @@ enum Defaults {
     /// Width ratio beyond which the frame budget stops shrinking, so long utterances at 4× width are not split into
     /// many small batches (each one a full Adam step).
     static let maxBudgetWidthRatio = 2.0
-    /// Consistency weight of CR-CTC (`--cr-ctc`).
+    /// Consistency weight of CR-CTC (two masked views per utterance with a consistency loss).
     static let crCTCWeight: Float = 0.2
     /// Silence after each evaluated utterance (0.32 s = 8 frames).
     static let evalTailSamples = 5120
@@ -69,8 +69,6 @@ var englishDictPath = ""
 var noiseBankPath = ""
 var voiceBankPath = ""
 var interCTCAfter: [Int] = []
-var useCRCTC = false
-var useTransducer = false
 var dictTextPaths: [String] = []
 var kanaLMPath = ""
 var evalDumpPath = ""
@@ -95,8 +93,6 @@ while argIdx < args.count {
         print("  --english-dict <path>              English pronunciation dictionary (CMU format) [required]")
         print("  --noise-bank <jsonl>               Manifest of noise clips mixed in during training")
         print("  --inter-ctc <layer,...>            Also train CTC on the readout after these layers (0-based, shared readout)")
-        print("  --cr-ctc                           CR-CTC: two masked views per utterance with a consistency loss")
-        print("  --rnnt                             Add a stateless RNN-T head trained jointly with CTC; eval decodes with it")
         print("  --voice-bank <jsonl>               Manifest of read-aloud bot voices laid over utterances (left out of the labels)")
         print("  --dict-text <path>                 Text added only to the kana-kanji dictionary (.txt/.srt or a directory; repeatable)")
         print("  --kana-lm <path>                   Kana text, one sentence per line (kanalm output). Fused into the eval CTC beam search as an n-gram LM")
@@ -150,10 +146,6 @@ while argIdx < args.count {
             interCTCAfter = args[argIdx + 1].split(separator: ",").compactMap { Int($0) }
             argIdx += 1
         }
-    case "--cr-ctc":
-        useCRCTC = true
-    case "--rnnt":
-        useTransducer = true
     case "--voice-bank":
         if (argIdx + 1) < args.count {
             voiceBankPath = args[argIdx + 1]
@@ -392,7 +384,8 @@ if 0 < epochs {
 
     MLXRandom.seed(Defaults.seed)
     // Continuing from trained weights keeps their shape (attention blocks included); fresh runs use HawkShape.
-    var mlxNetwork = MLXHawkNetwork(outputDim: kanaVocabulary.size, transducer: useTransducer)
+    // The RNN-T head is a training-only auxiliary loss; inference reads the CTC readout.
+    var mlxNetwork = MLXHawkNetwork(outputDim: kanaVocabulary.size, transducer: true)
     if let weights = importedWeights {
         mlxNetwork = MLXHawkNetwork(weights: weights)
     }
@@ -414,13 +407,11 @@ if 0 < epochs {
         print("  intermediate CTC after layers \(interCTCAfter) (weight \(MLXHawkTrainer.interCTCWeight))")
     }
     if mlxNetwork.transducer.isEmpty != true {
-        print("  RNN-T: stateless predictor (context \(HawkShape.transducerContext)), joiner \(HawkShape.transducerDim), " +
-              "loss \(MLXHawkTrainer.transducerWeight) RNN-T + \(1.0 - MLXHawkTrainer.transducerWeight) CTC")
+        print("  RNN-T auxiliary loss: stateless predictor (context \(HawkShape.transducerContext)), joiner \(HawkShape.transducerDim), " +
+              "loss \(MLXHawkTrainer.transducerWeight) RNN-T + \(1.0 - MLXHawkTrainer.transducerWeight) CTC (inference uses CTC)")
     }
-    if useCRCTC {
-        trainer.consistencyWeight = Defaults.crCTCWeight
-        print("  CR-CTC: two masked views, consistency weight \(Defaults.crCTCWeight)")
-    }
+    trainer.consistencyWeight = Defaults.crCTCWeight
+    print("  CR-CTC: two masked views, consistency weight \(Defaults.crCTCWeight)")
     var scheduler = CosineLRScheduler(lrMax: Defaults.lrMax, lrMin: 0.0)
     // Fine-tuning from trained weights anneals from lrMin to zero over the whole run, without warmup.
     if importedWeights != nil {
@@ -889,13 +880,7 @@ DispatchQueue.concurrentPerform(iterations: evalWorkers) { worker in
         // of a stream's speech chunks does; the gain stays that of the utterance.
         let features = SpeechDataset.extractFeaturesFromPCM(pcmData: pcm16k + [Float](repeating: 0.0, count: Defaults.evalTailSamples),
                                                             rmsSampleCount: pcm16k.count)
-        var kana = ""
-        if let ids = model.transducerLabels(features: features) {
-            kana = kanaVocabulary.idsToText(ids)
-        }
-        if model.weights.transducer == nil {
-            kana = ctcDecoder.decode(logProbs: model.logProbs(features: features)).text
-        }
+        let kana = ctcDecoder.decode(logProbs: model.logProbs(features: features)).text
         let kanji = kanjiDecoder.decode(kanaText: kana)
         let targetKana = converter.convertToHiragana(pair.text)
         let goldKanji = kanjiDecoder.decode(kanaText: targetKana)
