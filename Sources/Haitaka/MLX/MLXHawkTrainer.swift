@@ -19,6 +19,8 @@ public final class MLXHawkTrainer: @unchecked Sendable {
     /// Compiled training steps keyed by padded sequence length (frames rounded up to a multiple of 32).
     private var compiledSteps: [Int: ([MLXArray]) -> [MLXArray]] = [:]
     private var compiledClusterSteps: [Int: ([MLXArray]) -> [MLXArray]] = [:]
+    private var compiledGradSteps: [Int: ([MLXArray]) -> [MLXArray]] = [:]
+    private var compiledApply: (([MLXArray]) -> [MLXArray])? = nil
 
     /// MLX buffer cache limit at the default width. Each padded sequence length needs its own buffers, so the cache
     /// grows without bound; a limit below one step's working set forces reallocation every step and slows training.
@@ -35,6 +37,9 @@ public final class MLXHawkTrainer: @unchecked Sendable {
     /// CR-CTC: each utterance is seen as two views with different time and frequency masks, and the frame posteriors
     /// of the two views are pulled together (symmetric KL against the other view held fixed). 0 turns it off.
     public var consistencyWeight: Float = 0.0
+    /// Sub-batches whose gradients are summed before one update (1: the whole batch at once). Each part's loss is
+    /// weighted by its share of the labels, so the update is that of the whole batch while activations need only a part.
+    public var gradientAccumulation = 1
     /// Masks of a CR-CTC view: frequency masks over the mel channels (each also masks its delta) and time masks.
     public static let freqMasks = 2
     public static let freqMaskWidth = 15
@@ -69,6 +74,8 @@ public final class MLXHawkTrainer: @unchecked Sendable {
         adamSteps = 0
         compiledSteps.removeAll()
         compiledClusterSteps.removeAll()
+        compiledGradSteps.removeAll()
+        compiledApply = nil
         eval(network, optimizer)
     }
 
@@ -102,29 +109,16 @@ public final class MLXHawkTrainer: @unchecked Sendable {
             return 0.0
         }
         let consistency = 0.0 < consistencyWeight
-        var viewFeatures = validFeatures
-        var viewTargets = validTargets
-        var viewCounts = frameCounts
-        if consistency {
-            viewFeatures += validFeatures
-            viewTargets += validTargets
-            viewCounts += frameCounts
-        }
-        let (features, maxT) = padded(viewFeatures)
-        let targets = MLXCTCLoss.ExtendedTargets(targetsBatch: viewTargets, frameCounts: viewCounts, blankId: blankId)
-        var maskArrays: [MLXArray] = []
-        if consistency {
-            maskArrays = viewMasks(frameCounts: viewCounts, maxT: maxT)
-        }
-        let transducerBase = 8 + maskArrays.count
         let useTransducer = network.transducer.isEmpty != true
-        var transducerArrays: [MLXArray] = []
-        var labelPositions = 0
-        if useTransducer {
-            transducerArrays = transducerInputs(targets: viewTargets, blankId: blankId)
-            labelPositions = transducerArrays[1].dim(1)
+        var maskCount = 0
+        if consistency {
+            maskCount = 2
         }
-        let inputCount = transducerBase + transducerArrays.count
+        let transducerBase = 8 + maskCount
+        var inputCount = transducerBase
+        if useTransducer {
+            inputCount += 3
+        }
         let interAfter = interCTCAfter
         let consistencyW = consistencyWeight
         let stack = StreamingFeatureFrontEnd.frameStack
@@ -188,36 +182,138 @@ public final class MLXHawkTrainer: @unchecked Sendable {
             return [loss * scale] + parts.map { $0 * scale }
         }
         let lg = valueAndGrad(model: network, lossFn)
-        // The learning rate is passed as the last input so the compiled graph reads it as an argument, not a constant.
-        func step(arrays: [MLXArray]) -> [MLXArray] {
-            let (lossValues, grads) = lg(self.network, Array(arrays[0..<inputCount]))
-            let (clipped, norm) = clipGradNorm(gradients: grads, maxNorm: 5.0)
-            let outer = self.optimizer.learningRate
-            self.optimizer.learningRate = arrays[inputCount]
-            self.optimizer.update(model: self.network, gradients: clipped)
-            self.optimizer.learningRate = outer
-            return lossValues + [norm]
-        }
-        var stepFn: ([MLXArray]) -> [MLXArray] = step
-        if compiled {
-            let key = maxT * 100_000 + labelPositions
-            switch compiledSteps[key] {
-            case .some(let cached):
-                stepFn = cached
-            case .none:
-                let fn = compile(inputs: [network, optimizer], outputs: [network, optimizer], step)
-                compiledSteps[key] = fn
-                stepFn = fn
+
+        /// Inputs of the rows in `rows` (with their second view for CR-CTC) and their compile key.
+        func inputs(_ rows: Range<Int>, part: Int) -> (arrays: [MLXArray], key: Int) {
+            var viewFeatures = Array(validFeatures[rows])
+            var viewTargets = Array(validTargets[rows])
+            var viewCounts = Array(frameCounts[rows])
+            if consistency {
+                viewFeatures += viewFeatures
+                viewTargets += viewTargets
+                viewCounts += viewCounts
             }
+            let (features, maxT) = padded(viewFeatures)
+            let targets = MLXCTCLoss.ExtendedTargets(targetsBatch: viewTargets, frameCounts: viewCounts, blankId: blankId)
+            var arrays = [features] + targets.toArrays()
+            if consistency {
+                arrays += viewMasks(frameCounts: viewCounts, maxT: maxT, part: part)
+            }
+            var labelPositions = 0
+            if useTransducer {
+                let transducerArrays = transducerInputs(targets: viewTargets, blankId: blankId)
+                labelPositions = transducerArrays[1].dim(1)
+                arrays += transducerArrays
+            }
+            return (arrays, maxT * 100_000 + labelPositions)
         }
+
         adamSteps += 1
         let t = Float(adamSteps)
         let lr = optimizer.learningRate * ((1.0 - pow(optimizer.betas.1, t)).squareRoot() / (1.0 - pow(optimizer.betas.0, t)))
-        let lossValues = stepFn([features] + targets.toArrays() + maskArrays + transducerArrays + [lr])
-        eval(network, optimizer, lossValues)
-        lastGradientNorm = lossValues[lossValues.count - 1].item(Float.self)
-        lastLossParts = lossValues[1 ..< (lossValues.count - 1)].map { $0.item(Float.self) }
-        return lossValues[0].item(Float.self)
+        let rowCount = validFeatures.count
+        let partCount = max(1, min(gradientAccumulation, rowCount))
+
+        if partCount == 1 {
+            // The learning rate is passed as the last input so the compiled graph reads it as an argument, not a constant.
+            func step(arrays: [MLXArray]) -> [MLXArray] {
+                let (lossValues, grads) = lg(self.network, Array(arrays[0..<inputCount]))
+                let (clipped, norm) = clipGradNorm(gradients: grads, maxNorm: 5.0)
+                let outer = self.optimizer.learningRate
+                self.optimizer.learningRate = arrays[inputCount]
+                self.optimizer.update(model: self.network, gradients: clipped)
+                self.optimizer.learningRate = outer
+                return lossValues + [norm]
+            }
+            let prepared = inputs(0 ..< rowCount, part: 0)
+            var stepFn: ([MLXArray]) -> [MLXArray] = step
+            if compiled {
+                switch compiledSteps[prepared.key] {
+                case .some(let cached):
+                    stepFn = cached
+                case .none:
+                    let fn = compile(inputs: [network, optimizer], outputs: [network, optimizer], step)
+                    compiledSteps[prepared.key] = fn
+                    stepFn = fn
+                }
+            }
+            let lossValues = stepFn(prepared.arrays + [lr])
+            eval(network, optimizer, lossValues)
+            lastGradientNorm = lossValues[lossValues.count - 1].item(Float.self)
+            lastLossParts = lossValues[1 ..< (lossValues.count - 1)].map { $0.item(Float.self) }
+            return lossValues[0].item(Float.self)
+        }
+
+        // Gradient accumulation: each part's loss is weighted by its share of the labels, so the summed gradient
+        // equals the whole batch's. Gradients travel as arrays sorted by parameter path.
+        let keys = network.trainableParameters().flattened().map { $0.0 }.sorted()
+        func gradStep(arrays: [MLXArray]) -> [MLXArray] {
+            let (values, grads) = lg(self.network, Array(arrays[0..<inputCount]))
+            let weight = arrays[inputCount]
+            let sortedGrads = grads.flattened().sorted { $0.0 < $1.0 }.map { $0.1 * weight }
+            return values.map { $0 * weight } + sortedGrads
+        }
+        func applyStep(arrays: [MLXArray]) -> [MLXArray] {
+            let grads = ModuleParameters.unflattened(Array(zip(keys, arrays[0..<keys.count])))
+            let (clipped, norm) = clipGradNorm(gradients: grads, maxNorm: 5.0)
+            let outer = self.optimizer.learningRate
+            self.optimizer.learningRate = arrays[keys.count]
+            self.optimizer.update(model: self.network, gradients: clipped)
+            self.optimizer.learningRate = outer
+            return [norm]
+        }
+        var labelTotal = 0
+        for targets in validTargets {
+            labelTotal += max(1, targets.count)
+        }
+        let partRows = (rowCount + partCount - 1) / partCount
+        var sums: [MLXArray] = []
+        var part = 0
+        while part * partRows < rowCount {
+            let rows = (part * partRows) ..< min(rowCount, (part + 1) * partRows)
+            var labels = 0
+            for targets in validTargets[rows] {
+                labels += max(1, targets.count)
+            }
+            let prepared = inputs(rows, part: part)
+            var gradFn: ([MLXArray]) -> [MLXArray] = gradStep
+            if compiled {
+                switch compiledGradSteps[prepared.key] {
+                case .some(let cached):
+                    gradFn = cached
+                case .none:
+                    let fn = compile(inputs: [network], outputs: [], gradStep)
+                    compiledGradSteps[prepared.key] = fn
+                    gradFn = fn
+                }
+            }
+            let out = gradFn(prepared.arrays + [MLXArray(Float(labels) / Float(labelTotal))])
+            if sums.isEmpty {
+                sums = out
+            }
+            if sums.count == out.count && part != 0 {
+                sums = zip(sums, out).map { $0 + $1 }
+            }
+            eval(sums)
+            part += 1
+        }
+        let valueCount = sums.count - keys.count
+        var applyFn: ([MLXArray]) -> [MLXArray] = applyStep
+        if compiled {
+            switch compiledApply {
+            case .some(let cached):
+                applyFn = cached
+            case .none:
+                let fn = compile(inputs: [network, optimizer], outputs: [network, optimizer], applyStep)
+                compiledApply = fn
+                applyFn = fn
+            }
+        }
+        let norm = applyFn(Array(sums[valueCount...]) + [lr])
+        eval(network, optimizer, norm)
+        lastGradientNorm = norm[0].item(Float.self)
+        lastLossParts = sums[1 ..< valueCount].map { $0.item(Float.self) }
+        return sums[0].item(Float.self)
     }
 
     /// Runs one HuBERT-style step: spans of input frames are zeroed and the network predicts the cluster class of
@@ -338,8 +434,8 @@ public final class MLXHawkTrainer: @unchecked Sendable {
         ]
     }
 
-    private func viewMasks(frameCounts: [Int], maxT: Int) -> [MLXArray] {
-        var rng = SplitMix64(seed: UInt64(adamSteps) &* 0x9E3779B97F4A7C15 &+ 17)
+    private func viewMasks(frameCounts: [Int], maxT: Int, part: Int) -> [MLXArray] {
+        var rng = SplitMix64(seed: UInt64(adamSteps) &* 0x9E3779B97F4A7C15 &+ UInt64(17 + part))
         let rows = frameCounts.count
         let tap = StreamingFeatureFrontEnd.tapDim
         let mel = tap / 2

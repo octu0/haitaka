@@ -40,6 +40,9 @@ enum Defaults {
     static let maxBudgetWidthRatio = 2.0
     /// Consistency weight of CR-CTC (two masked views per utterance with a consistency loss).
     static let crCTCWeight: Float = 0.2
+    /// Models wider than this split each batch into two parts whose gradients are summed before the update: with
+    /// CR-CTC's doubled rows a whole batch does not fit in memory (88M peaks at 45 GB, 173M at 65 GB).
+    static let accumulationAboveWidth = 576
     /// Silence after each evaluated utterance (0.32 s = 8 frames).
     static let evalTailSamples = 5120
     /// Seeds weight initialization, batch order and augmentation, so two runs differ only by their data.
@@ -412,6 +415,10 @@ if 0 < epochs {
     }
     trainer.consistencyWeight = Defaults.crCTCWeight
     print("  CR-CTC: two masked views, consistency weight \(Defaults.crCTCWeight)")
+    if Defaults.accumulationAboveWidth < mlxNetwork.modelDim {
+        trainer.gradientAccumulation = 2
+        print("  gradient accumulation: 2 parts per batch")
+    }
     var scheduler = CosineLRScheduler(lrMax: Defaults.lrMax, lrMin: 0.0)
     // Fine-tuning from trained weights anneals from lrMin to zero over the whole run, without warmup.
     if importedWeights != nil {

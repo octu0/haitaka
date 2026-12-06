@@ -322,6 +322,34 @@ final class HawkTests: XCTestCase {
         XCTAssertEqual(trainer.lastLossParts.count, 2)
     }
 
+    /// Accumulating the gradients of two parts gives the same loss and update as the whole batch at once.
+    func testGradientAccumulationMatchesWholeBatch() {
+        func trained(parts: Int) -> (loss: Float, weights: HawkWeights) {
+            MLXRandom.seed(11)
+            let net = MLXHawkNetwork(inputDim: 12, modelDim: 16, rnnDim: 24, mlpDim: 32, heads: 3, convWidth: 4, convRight: 1,
+                                     numLayers: 2, outputDim: 7, transducer: true)
+            let trainer = MLXHawkTrainer(network: net, learningRate: 0.01)
+            trainer.gradientAccumulation = parts
+            let batch: [[[Float]]] = [makeFeatures(frames: 24, dim: 12), makeFeatures(frames: 20, dim: 12, phase: 5),
+                                      makeFeatures(frames: 16, dim: 12, phase: 2), makeFeatures(frames: 9, dim: 12, phase: 7)]
+            let targets: [[Int]] = [[1, 2, 3, 2], [4, 5, 6], [2, 2], []]
+            let loss = trainer.trainBatchCTC(featuresBatch: batch, targetsBatch: targets)
+            return (loss, net.exportWeights())
+        }
+        let whole = trained(parts: 1)
+        let split = trained(parts: 2)
+        XCTAssertEqual(split.loss, whole.loss, accuracy: 1e-3 * abs(whole.loss))
+        let a = split.weights.layers[0].wX
+        let b = whole.weights.layers[0].wX
+        var worst: Float = 0.0
+        var i = 0
+        while i < a.count {
+            worst = max(worst, abs(a[i] - b[i]))
+            i += 1
+        }
+        XCTAssertLessThan(worst, 1e-5)
+    }
+
     /// The intermediate readout of the last layer is the final logits.
     func testIntermediateReadoutOfLastLayerIsTheOutput() {
         let net = smallNetwork()
