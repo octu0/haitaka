@@ -70,7 +70,6 @@ var batchSize = Defaults.batchSize
 var datasetPath = ""
 var englishDictPath = ""
 var noiseBankPath = ""
-var voiceBankPath = ""
 var interCTCAfter: [Int] = []
 var dictTextPaths: [String] = []
 var kanaLMPath = ""
@@ -96,7 +95,6 @@ while argIdx < args.count {
         print("  --english-dict <path>              English pronunciation dictionary (CMU format) [required]")
         print("  --noise-bank <jsonl>               Manifest of noise clips mixed in during training")
         print("  --inter-ctc <layer,...>            Also train CTC on the readout after these layers (0-based, shared readout)")
-        print("  --voice-bank <jsonl>               Manifest of read-aloud bot voices laid over utterances (left out of the labels)")
         print("  --dict-text <path>                 Text added only to the kana-kanji dictionary (.txt/.srt or a directory; repeatable)")
         print("  --kana-lm <path>                   Kana text, one sentence per line (kanalm output). Fused into the eval CTC beam search as an n-gram LM")
         print("  --eval-dump <jsonl>                Write per-utterance eval results")
@@ -147,11 +145,6 @@ while argIdx < args.count {
     case "--inter-ctc":
         if (argIdx + 1) < args.count {
             interCTCAfter = args[argIdx + 1].split(separator: ",").compactMap { Int($0) }
-            argIdx += 1
-        }
-    case "--voice-bank":
-        if (argIdx + 1) < args.count {
-            voiceBankPath = args[argIdx + 1]
             argIdx += 1
         }
     case "--dict-text":
@@ -205,17 +198,7 @@ if noiseBankPath.isEmpty != true {
     noiseBank = bank
     print("noise bank: \(noiseBankPath) (\(bank.count) clips, \(String(format: "%.1f", bank.totalSeconds / 60.0)) min; probability \(bank.probability) clean / \(bank.recordedProbability) with background sound, target SNR \(bank.snrRange.lowerBound)-\(bank.snrRange.upperBound) dB over voiced frames, counting the noise already present)")
 }
-var voiceBank: NoiseBank? = nil
-if voiceBankPath.isEmpty != true {
-    guard let clips = try? NoiseBank.loadClips(manifestPath: voiceBankPath), clips.isEmpty != true else {
-        print("error: cannot read voice bank \(voiceBankPath)")
-        exit(1)
-    }
-    let bank = NoiseBank.voice(clips: clips)
-    voiceBank = bank
-    print("voice bank: \(voiceBankPath) (\(bank.count) clips, \(String(format: "%.1f", bank.totalSeconds / 60.0)) min; probability \(bank.probability), SNR \(bank.snrRange.lowerBound)-\(bank.snrRange.upperBound) dB, placed once)")
-}
-let augmenter = FeatureAugmenter(noiseBank: noiseBank, voiceBank: voiceBank)
+let augmenter = FeatureAugmenter(noiseBank: noiseBank)
 
 if datasetPath.isEmpty {
     print("error: specify a manifest (JSONL). See train --help.")

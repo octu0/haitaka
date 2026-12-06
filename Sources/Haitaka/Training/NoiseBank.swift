@@ -129,16 +129,9 @@ public struct NoiseClip: @unchecked Sendable {
 /// recording that already carries background sound (streams, videos) with `recordedProbability`. Then a target SNR is drawn from `snrRange` and one random clip is added so the utterance reaches it. The SNR is measured
 /// on the voiced frames (pauses do not lower the reference), and the noise already in the utterance counts toward it:
 /// a clean recording gets the whole amount, a stream that already carries game audio gets only what is missing, and an
-/// utterance already noisier than the target is left as it is.
-/// Background noise (game audio, BGM, sound effects) is tiled over the whole utterance. Read-aloud bot voices
-/// (`voice`) are placed once at a random position, as a bot reads a comment over the streamer.
+/// utterance already noisier than the target is left as it is. The clip starts at a random offset and repeats to
+/// cover the utterance.
 public final class NoiseBank: @unchecked Sendable {
-    public enum Placement: Sendable {
-        /// The clip starts at a random offset and repeats to cover the utterance.
-        case tiled
-        /// The clip is added once at a random position; it may run past either end of the utterance.
-        case once
-    }
 
     public static let sampleRate = 16000
     /// Probability that a clean recording gets noise, and that a recording with its own background sound does.
@@ -154,15 +147,11 @@ public final class NoiseBank: @unchecked Sendable {
     public static let voicedRatio: Float = 0.1
     /// The quietest fraction of frames gives the noise already in the utterance.
     public static let floorFraction: Float = 0.1
-    /// Bot voices are as loud as the streamer or a little quieter.
-    public static let voiceProbability: Double = 0.3
-    public static let voiceSNRRange: ClosedRange<Float> = 0.0...10.0
 
     private let clips: [NoiseClip]
     public let probability: Double
     public let recordedProbability: Double
     public let snrRange: ClosedRange<Float>
-    public let placement: Placement
 
     public var count: Int {
         return clips.count
@@ -179,46 +168,19 @@ public final class NoiseBank: @unchecked Sendable {
     /// `clips` are 16 kHz mono PCM. Empty clips are dropped.
     public convenience init(clips: [[Float]], probability: Double = NoiseBank.probability,
                             recordedProbability: Double = NoiseBank.recordedProbability,
-                            snrRange: ClosedRange<Float> = NoiseBank.snrRange, placement: Placement = .tiled) {
+                            snrRange: ClosedRange<Float> = NoiseBank.snrRange) {
         self.init(noiseClips: clips.map { NoiseClip(floats: $0) }, probability: probability,
-                  recordedProbability: recordedProbability, snrRange: snrRange, placement: placement)
+                  recordedProbability: recordedProbability, snrRange: snrRange)
     }
 
     /// Empty clips are dropped.
     public init(noiseClips: [NoiseClip], probability: Double = NoiseBank.probability,
                 recordedProbability: Double = NoiseBank.recordedProbability,
-                snrRange: ClosedRange<Float> = NoiseBank.snrRange, placement: Placement = .tiled) {
+                snrRange: ClosedRange<Float> = NoiseBank.snrRange) {
         self.clips = noiseClips.filter { 0 < $0.count }
         self.probability = probability
         self.recordedProbability = recordedProbability
         self.snrRange = snrRange
-        self.placement = placement
-    }
-
-    /// A bank of read-aloud bot voices: placed once at `voiceSNRRange` with `voiceProbability`.
-    public static func voice(clips: [[Float]]) -> NoiseBank {
-        return NoiseBank(clips: clips, probability: voiceProbability, recordedProbability: voiceProbability,
-                         snrRange: voiceSNRRange, placement: .once)
-    }
-
-    /// Loads the WAV files listed in a JSONL manifest (`path` key), resampled to 16 kHz. Unreadable files are skipped.
-    public static func loadClips(manifestPath: String) throws -> [[Float]] {
-        let content = try String(contentsOfFile: manifestPath, encoding: .utf8)
-        var clips: [[Float]] = []
-        for line in content.split(separator: "\n") {
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  let path = obj["path"] as? String else {
-                continue
-            }
-            guard let wav = SpeechDataset.loadWavFile(path: path) else {
-                continue
-            }
-            let pcm = SpeechDataset.resampleTo16k(pcmData: wav.pcmData, sampleRate: wav.sampleRate)
-            if pcm.isEmpty != true {
-                clips.append(pcm)
-            }
-        }
-        return clips
     }
 
     /// Loads the clips of a JSONL manifest (`path` key): 16 kHz mono 16-bit WAVs are mapped from their files, other files
@@ -270,10 +232,6 @@ public final class NoiseBank: @unchecked Sendable {
         }
         let snrDB = Float.random(in: snrRange, using: &rng)
         let clip = clips[Int.random(in: 0..<clips.count, using: &rng)]
-        if placement == .once {
-            let start = Int.random(in: -(clip.count / 2)...max(-(clip.count / 2), speech.count - clip.count / 2), using: &rng)
-            return Self.overlay(speech: speech, voice: clip.samples(), start: start, snrDB: snrDB)
-        }
         let offset = Int.random(in: 0..<clip.count, using: &rng)
         let missing = level.voiced / powf(10.0, snrDB / 10.0) - level.floor
         if missing <= 0.0 {
@@ -318,27 +276,6 @@ public final class NoiseBank: @unchecked Sendable {
             i += 1
         }
         return (voicedSum / Float(max(1, voicedCount)), floorSum / Float(floorCount))
-    }
-
-    /// Adds `voice` once, its first sample at `start` (negative starts cut its head, and its tail is cut at the end).
-    /// The gain sets the voice's own RMS to speechRMS / 10^(SNR/20), so the SNR is the level while the voice sounds.
-    public static func overlay(speech: [Float], voice: [Float], start: Int, snrDB: Float) -> [Float] {
-        if voice.isEmpty || speech.isEmpty {
-            return speech
-        }
-        let speechRMS = rms(speech)
-        let voiceRMS = rms(voice)
-        if speechRMS <= 1e-6 || voiceRMS <= 1e-6 {
-            return speech
-        }
-        let gain = speechRMS / voiceRMS / powf(10.0, snrDB / 20.0)
-        var out = speech
-        var j = max(0, -start)
-        while j < voice.count && start + j < out.count {
-            out[start + j] += voice[j] * gain
-            j += 1
-        }
-        return out
     }
 
     /// Deterministic mix at an SNR against the whole-utterance RMS. `noise` is read from `offset` and wraps around.
