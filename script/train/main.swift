@@ -43,6 +43,9 @@ enum Defaults {
     /// Models wider than this split each batch into two parts whose gradients are summed before the update: with
     /// CR-CTC's doubled rows a whole batch does not fit in memory (88M peaks at 45 GB, 173M at 65 GB).
     static let accumulationAboveWidth = 576
+    /// Frame counts of the training audio, reused while a file keeps its size and modification time (computing one
+    /// runs the whole feature front end).
+    static let frameCountCache = ".tmp/frame_counts.tsv"
     /// Silence after each evaluated utterance (0.32 s = 8 frames).
     static let evalTailSamples = 5120
     /// Seeds weight initialization, batch order and augmentation, so two runs differ only by their data.
@@ -259,6 +262,8 @@ let sampleLimit = min(maxTrainSamples ?? rawPairs.count, rawPairs.count)
 let trainTextLines = rawPairs.prefix(sampleLimit).map { $0.text }
 
 let kanjiConverter = KanjiConverter(english: englishDict)
+// Converted once on all workers; the vocabulary and the dataset both use it.
+let trainKanaLines = kanjiConverter.convertAllToHiragana(trainTextLines, workers: numWorkers)
 
 var importedWeights: HawkWeights? = nil
 if let impPath = importWeightsPath {
@@ -286,7 +291,7 @@ case .some(let embedded):
     kanaVocabulary = embedded
     print("using embedded kana vocabulary: \(embedded.size) symbols")
 case .none:
-    kanaVocabulary = TextVocabulary(corpus: trainTextLines.map { kanjiConverter.convertToHiragana($0) })
+    kanaVocabulary = TextVocabulary(corpus: trainKanaLines)
 }
 
 var dictTextLines: [String] = []
@@ -328,7 +333,9 @@ let startTime = CFAbsoluteTimeGetCurrent()
 let dataset = SpeechDataset.lazyFromManifest(
     pairs: rawPairs.prefix(sampleLimit).map { (path: $0.path, text: $0.text) },
     workers: numWorkers,
-    english: englishDict
+    english: englishDict,
+    frameCountCache: Defaults.frameCountCache,
+    hiragana: trainKanaLines
 )
 print("dataset ready: \(dataset.count) samples (\(String(format: "%.3f", CFAbsoluteTimeGetCurrent() - startTime)) s)")
 for i in 0..<min(3, dataset.count) {

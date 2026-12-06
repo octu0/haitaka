@@ -25,6 +25,8 @@ public struct KanaKanjiEntry: Sendable {
 public final class KanaKanjiDictionary: @unchecked Sendable {
     /// Bigram/unigram interpolation weight (1.0 = bigram only).
     private let bigramInterpolation: Float = 0.7
+    /// Texts tokenized in parallel at a time while building from a corpus (bounds the tokens held in memory).
+    static let tokenizeBlock = 50_000
 
     private var entriesByReading: [String: [KanaKanjiEntry]] = [:]
     private var readingTotals: [String: Int] = [:]
@@ -177,72 +179,96 @@ public final class KanaKanjiDictionary: @unchecked Sendable {
     /// Builds entries, word bigrams and punctuation statistics from transcripts.
     ///
     /// Surfaces and readings come from the same tokenization; readings estimated separately would
-    /// not match the kana the acoustic model emits.
-    public func buildFromCorpus(rawTexts: [String], converter: KanjiConverter = KanjiConverter()) {
+    /// not match the kana the acoustic model emits. Texts are tokenized in parallel blocks of `tokenizeBlock`, then
+    /// counted in their original order, so the result does not depend on `workers`.
+    public func buildFromCorpus(rawTexts: [String], converter: KanjiConverter = KanjiConverter(),
+                                workers: Int = ProcessInfo.processInfo.activeProcessorCount) {
         var commaFollows: [String: Int] = [:]
         var wordOccurrences: [String: Int] = [:]
         var finalPunctCounts: [Character: Int] = [:]
         var sentenceCount = 0
 
-        for text in rawTexts {
-            var prevWord: String? = nil
-
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty != true {
-                sentenceCount += 1
-                if let last = trimmed.last {
-                    if punctuationCharacters.contains(last) {
-                        finalPunctCounts[last, default: 0] += 1
+        final class TokenBuffer: @unchecked Sendable {
+            var lists: [[KanjiConverter.Token]]
+            init(count: Int) {
+                self.lists = [[KanjiConverter.Token]](repeating: [], count: count)
+            }
+        }
+        var blockStart = 0
+        while blockStart < rawTexts.count {
+            let block = Array(rawTexts[blockStart ..< min(rawTexts.count, blockStart + Self.tokenizeBlock)])
+            blockStart += Self.tokenizeBlock
+            let tokens = TokenBuffer(count: block.count)
+            let workerCount = max(1, workers)
+            DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+                var i = worker
+                while i < block.count {
+                    autoreleasepool {
+                        tokens.lists[i] = converter.tokenize(block[i])
                     }
+                    i += workerCount
                 }
             }
+            for (k, text) in block.enumerated() {
+                var prevWord: String? = nil
 
-            // Count "、" directly after each word.
-            var lastContentWord: String? = nil
-            for token in converter.tokenize(text) {
-                let surface = token.surface.trimmingCharacters(in: .whitespacesAndNewlines)
-                if surface.isEmpty {
-                    continue
-                }
-
-                // Punctuation tokens have no reading; record them only as following the previous word.
-                if surface.count == 1 {
-                    if let ch = surface.first {
-                        if punctuationCharacters.contains(ch) {
-                            switch lastContentWord {
-                            case .some(let w):
-                                if ch == "、" {
-                                    commaFollows[w, default: 0] += 1
-                                }
-                            case .none:
-                                break
-                            }
-                            continue
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty != true {
+                    sentenceCount += 1
+                    if let last = trimmed.last {
+                        if punctuationCharacters.contains(last) {
+                            finalPunctCounts[last, default: 0] += 1
                         }
                     }
                 }
 
-                let reading = token.reading
-                if reading.isEmpty {
-                    continue
-                }
+                // Count "、" directly after each word.
+                var lastContentWord: String? = nil
+                for token in tokens.lists[k] {
+                    let surface = token.surface.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if surface.isEmpty {
+                        continue
+                    }
 
-                addEntry(KanaKanjiEntry(reading: reading, surface: surface, frequency: 1))
-                // Also index colloquial readings of the same surface (あたし -> 私).
-                for variant in KanjiConverter.readingVariants[surface] ?? [] {
-                    addEntry(KanaKanjiEntry(reading: variant, surface: surface, frequency: 1))
-                }
-                wordOccurrences[surface, default: 0] += 1
-                lastContentWord = surface
+                    // Punctuation tokens have no reading; record them only as following the previous word.
+                    if surface.count == 1 {
+                        if let ch = surface.first {
+                            if punctuationCharacters.contains(ch) {
+                                switch lastContentWord {
+                                case .some(let w):
+                                    if ch == "、" {
+                                        commaFollows[w, default: 0] += 1
+                                    }
+                                case .none:
+                                    break
+                                }
+                                continue
+                            }
+                        }
+                    }
 
-                switch prevWord {
-                case .some(let pWord):
-                    addBigram(from: pWord, to: surface)
-                case .none:
-                    ()
-                }
+                    let reading = token.reading
+                    if reading.isEmpty {
+                        continue
+                    }
 
-                prevWord = surface
+                    addEntry(KanaKanjiEntry(reading: reading, surface: surface, frequency: 1))
+                    // Also index colloquial readings of the same surface (あたし -> 私).
+                    for variant in KanjiConverter.readingVariants[surface] ?? [] {
+                        addEntry(KanaKanjiEntry(reading: variant, surface: surface, frequency: 1))
+                    }
+                    wordOccurrences[surface, default: 0] += 1
+                    lastContentWord = surface
+
+                    switch prevWord {
+                    case .some(let pWord):
+                        addBigram(from: pWord, to: surface)
+                    case .none:
+                        ()
+                    }
+
+                    prevWord = surface
+                }
             }
         }
 

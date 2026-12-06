@@ -112,6 +112,22 @@ final class KanaKanjiDecoderTests: XCTestCase {
         XCTAssertTrue(resNetflix == "Netflix" || resNetflix == "ネットフリックス")
     }
 
+    /// Tokenizing in parallel gives the same dictionary as one worker.
+    func testParallelBuildMatchesSingleWorker() {
+        let corpus = ["人工知能の技術が進歩している。", "今日は良い天気ですね。", "私は皆と行く。", "明日も天気が良いといいな、と思う。",
+                      "技術の進歩はすごい。", "皆さん、こんにちは。", "人工の湖が見える。", "良い天気だね！"]
+        let single = KanaKanjiDictionary()
+        single.buildFromCorpus(rawTexts: corpus, workers: 1)
+        let parallel = KanaKanjiDictionary()
+        parallel.buildFromCorpus(rawTexts: corpus, workers: 4)
+        XCTAssertEqual(parallel.count, single.count)
+        for reading in ["じんこー", "てんき", "わたし", "みんな", "ぎじゅつ", "しんぽ"] {
+            XCTAssertEqual(parallel.lookupExact(reading: reading).map { "\($0.surface):\($0.frequency)" },
+                           single.lookupExact(reading: reading).map { "\($0.surface):\($0.frequency)" }, reading)
+        }
+        XCTAssertEqual(parallel.sentenceFinalPunctuation, single.sentenceFinalPunctuation)
+    }
+
     func testBuildFromCorpusRetainsSeedVocabulary() {
         let dict = KanaKanjiDictionary()
         let corpus = [

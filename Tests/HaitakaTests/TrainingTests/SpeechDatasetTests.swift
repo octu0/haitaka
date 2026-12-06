@@ -77,4 +77,60 @@ final class SpeechDatasetTests: XCTestCase {
             f += 1
         }
     }
+
+    /// Writes a 16 kHz mono 16-bit WAV of a tone.
+    private func writeTone(_ path: String, samples: Int) throws {
+        var bytes: [UInt8] = []
+        func u32(_ v: UInt32) { bytes += [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8(v >> 24)] }
+        func u16(_ v: UInt16) { bytes += [UInt8(v & 0xFF), UInt8(v >> 8)] }
+        bytes += Array("RIFF".utf8); u32(UInt32(36 + samples * 2)); bytes += Array("WAVE".utf8)
+        bytes += Array("fmt ".utf8); u32(16); u16(1); u16(1); u32(16000); u32(32000); u16(2); u16(16)
+        bytes += Array("data".utf8); u32(UInt32(samples * 2))
+        var n = 0
+        while n < samples {
+            u16(UInt16(bitPattern: Int16(8000.0 * sinf(Float(n) * 0.07))))
+            n += 1
+        }
+        try Data(bytes).write(to: URL(fileURLWithPath: path))
+    }
+
+    /// Frame counts are written to the cache, read back while the file is unchanged, and recomputed once it changes.
+    func testFrameCountCacheIsReusedAndRefreshed() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("framecache_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let wav = dir.appendingPathComponent("a.wav").path
+        let cache = dir.appendingPathComponent("frames.tsv").path
+        try writeTone(wav, samples: 16000)
+        let first = SpeechDataset.lazyFromManifest(pairs: [(path: wav, text: "あ")], workers: 2, frameCountCache: cache)
+        let frames = try XCTUnwrap(first.metaSamples.first).frameCount
+        XCTAssertLessThan(0, frames)
+        var entries = SpeechDataset.loadFrameCounts(path: cache)
+        let entry = try XCTUnwrap(entries[wav])
+        XCTAssertEqual(entry.frames, frames)
+        // A cached count is used as is while the file keeps its size and time.
+        entries[wav] = SpeechDataset.FrameCountEntry(size: entry.size, modified: entry.modified, frames: 7)
+        SpeechDataset.saveFrameCounts(entries, path: cache)
+        let reused = SpeechDataset.lazyFromManifest(pairs: [(path: wav, text: "あ")], workers: 2, frameCountCache: cache)
+        XCTAssertEqual(reused.metaSamples.first?.frameCount, 7)
+        // A changed file is counted again.
+        try writeTone(wav, samples: 32000)
+        let refreshed = SpeechDataset.lazyFromManifest(pairs: [(path: wav, text: "あ")], workers: 2, frameCountCache: cache)
+        XCTAssertLessThan(frames, try XCTUnwrap(refreshed.metaSamples.first).frameCount)
+        XCTAssertEqual(SpeechDataset.loadFrameCounts(path: cache)[wav]?.frames, refreshed.metaSamples.first?.frameCount)
+    }
+
+    /// Converting in parallel keeps the order and matches one-by-one conversion, and the dataset takes given kana.
+    func testParallelKanaConversionAndGivenKana() throws {
+        let converter = KanjiConverter()
+        let texts = ["今日は良い天気ですね。", "私は皆と行く。", "3,000円です", "あ", "", "人工知能の技術"]
+        XCTAssertEqual(converter.convertAllToHiragana(texts, workers: 3), texts.map { converter.convertToHiragana($0) })
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("givenkana_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let wav = dir.appendingPathComponent("a.wav").path
+        try writeTone(wav, samples: 16000)
+        let dataset = SpeechDataset.lazyFromManifest(pairs: [(path: wav, text: "今日")], workers: 1, hiragana: ["きょー"])
+        XCTAssertEqual(dataset.metaSamples.first?.hiraganaText, "きょー")
+    }
 }

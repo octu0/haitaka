@@ -1057,6 +1057,28 @@ public struct KanjiConverter: Sendable {
     }
 
     /// Normalizes text to hiragana with punctuation (see `kanaOnly`).
+    /// `convertToHiragana` of every text, computed on `workers` threads; the order is kept.
+    public func convertAllToHiragana(_ texts: [String], workers: Int) -> [String] {
+        final class Buffer: @unchecked Sendable {
+            var items: [String]
+            init(count: Int) {
+                self.items = [String](repeating: "", count: count)
+            }
+        }
+        let buffer = Buffer(count: texts.count)
+        let workerCount = max(1, workers)
+        DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+            var i = worker
+            while i < texts.count {
+                autoreleasepool {
+                    buffer.items[i] = convertToHiragana(texts[i])
+                }
+                i += workerCount
+            }
+        }
+        return buffer.items
+    }
+
     public func convertToHiragana(_ text: String) -> String {
         if text.isEmpty {
             return ""

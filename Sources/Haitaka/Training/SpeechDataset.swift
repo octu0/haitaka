@@ -68,18 +68,28 @@ public final class SpeechDataset: @unchecked Sendable {
         return (pcm16k, extractFeaturesFromPCM(pcmData: pcm16k))
     }
 
-    /// Builds the dataset from manifest pairs. Utterances that yield no feature frames are dropped.
+    /// Builds the dataset from manifest pairs. Utterances that yield no feature frames are dropped. `hiragana`, when
+    /// given, holds the kana of each pair's text (already converted by the caller); otherwise it is converted here.
     public static func lazyFromManifest(
         pairs: [(path: String, text: String)],
         workers: Int = 8,
-        english: EnglishPronunciations? = nil
+        english: EnglishPronunciations? = nil,
+        frameCountCache: String? = nil,
+        hiragana: [String]? = nil
     ) -> SpeechDataset {
         final class MetaBuffer: @unchecked Sendable {
             var items: [SampleMeta?]
+            var counted: [FrameCountEntry?]
             init(count: Int) {
                 self.items = [SampleMeta?](repeating: nil, count: count)
+                self.counted = [FrameCountEntry?](repeating: nil, count: count)
             }
         }
+        var cached: [String: FrameCountEntry] = [:]
+        if let cachePath = frameCountCache {
+            cached = loadFrameCounts(path: cachePath)
+        }
+        let known = cached
         let buffer = MetaBuffer(count: pairs.count)
         let workerCount = max(1, workers)
 
@@ -89,20 +99,105 @@ public final class SpeechDataset: @unchecked Sendable {
             while i < pairs.count {
                 let pair = pairs[i]
                 autoreleasepool {
-                    let frameCount = loadFeatures(path: pair.path).features.count
+                    let stamp = fileStamp(path: pair.path)
+                    var frameCount = -1
+                    if let entry = known[pair.path], let current = stamp, entry.size == current.size, entry.modified == current.modified {
+                        frameCount = entry.frames
+                    }
+                    if frameCount < 0 {
+                        frameCount = loadFeatures(path: pair.path).features.count
+                        if let current = stamp {
+                            buffer.counted[i] = FrameCountEntry(size: current.size, modified: current.modified, frames: frameCount)
+                        }
+                    }
                     if 0 < frameCount {
-                        buffer.items[i] = SampleMeta(
-                            path: pair.path,
-                            rawText: pair.text,
-                            hiraganaText: converter.convertToHiragana(pair.text),
-                            frameCount: frameCount
-                        )
+                        var kana = ""
+                        if let given = hiragana {
+                            kana = given[i]
+                        }
+                        if hiragana == nil {
+                            kana = converter.convertToHiragana(pair.text)
+                        }
+                        buffer.items[i] = SampleMeta(path: pair.path, rawText: pair.text, hiraganaText: kana, frameCount: frameCount)
                     }
                 }
                 i += workerCount
             }
         }
+        if let cachePath = frameCountCache {
+            var merged = cached
+            var added = 0
+            var i = 0
+            while i < pairs.count {
+                if let entry = buffer.counted[i] {
+                    merged[pairs[i].path] = entry
+                    added += 1
+                }
+                i += 1
+            }
+            if 0 < added {
+                saveFrameCounts(merged, path: cachePath)
+            }
+            print("frame counts: \(pairs.count - added) from \(cachePath), \(added) computed")
+        }
         return SpeechDataset(metaSamples: buffer.items.compactMap { $0 })
+    }
+
+    /// Frame count of an audio file, valid while the file keeps its size and modification time.
+    public struct FrameCountEntry: Sendable, Equatable {
+        public let size: Int64
+        public let modified: Int64
+        public let frames: Int
+    }
+
+    /// First line of a frame count cache; a cache written for other front-end settings is ignored.
+    static var frameCountHeader: String {
+        return "#frames inputDim=\(StreamingFeatureFrontEnd.inputDim) stack=\(StreamingFeatureFrontEnd.frameStack)"
+    }
+
+    /// Size and modification time (nanoseconds) of a file, or nil if it cannot be read.
+    static func fileStamp(path: String) -> (size: Int64, modified: Int64)? {
+        var info = stat()
+        if stat(path, &info) != 0 {
+            return nil
+        }
+        return (Int64(info.st_size), Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec))
+    }
+
+    /// Reads a cache of tab-separated `path size modified frames` lines; empty when missing or for other settings.
+    public static func loadFrameCounts(path: String) -> [String: FrameCountEntry] {
+        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return [:]
+        }
+        var lines = content.split(separator: "\n", omittingEmptySubsequences: true)
+        if lines.isEmpty || String(lines[0]) != frameCountHeader {
+            return [:]
+        }
+        lines.removeFirst()
+        var result: [String: FrameCountEntry] = [:]
+        result.reserveCapacity(lines.count)
+        for line in lines {
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+            if fields.count != 4 {
+                continue
+            }
+            guard let size = Int64(fields[1]), let modified = Int64(fields[2]), let frames = Int(fields[3]) else {
+                continue
+            }
+            result[String(fields[0])] = FrameCountEntry(size: size, modified: modified, frames: frames)
+        }
+        return result
+    }
+
+    /// Writes the cache atomically, sorted by path.
+    public static func saveFrameCounts(_ entries: [String: FrameCountEntry], path: String) {
+        var text = frameCountHeader + "\n"
+        for key in entries.keys.sorted() {
+            if let e = entries[key] {
+                text += "\(key)\t\(e.size)\t\(e.modified)\t\(e.frames)\n"
+            }
+        }
+        try? text.write(toFile: path, atomically: true, encoding: .utf8)
     }
 
     /// Zero crossings on each side of the resampling kernel; the Blackman window stops the band at about -58 dB.
