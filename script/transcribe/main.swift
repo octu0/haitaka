@@ -10,15 +10,14 @@ var kanaLMPath = ""
 /// Segmentation of long audio: each span is decoded on its own with silence added before and after it, as the model
 /// was trained on single utterances (decoding several sentences in one pass lets earlier ones disturb later ones).
 enum TranscribeDefaults {
-    /// Longest span (seconds); longer speech is split at its quietest window.
+    /// Longest span (seconds); longer speech is split at its quietest window. Spans follow `SpeechChunker`'s gap and
+    /// hangover defaults: on streams, finer splits lose context (12-08, 27 five-minute parts of the live-commentary
+    /// streams: one pass 37.6%, these spans 30.4%, splitting at 0.1 s gaps 31.9% kana CER).
     static let maxSegmentSeconds = 20.0
-    // TEMP (12-08 segmentation check): HAITAKA_MERGE_GAP / HAITAKA_HANGOVER / HAITAKA_LEAD / HAITAKA_TAIL override these.
-    static let mergeGapSeconds = Float(ProcessInfo.processInfo.environment["HAITAKA_MERGE_GAP"] ?? "") ?? 0.35
-    static let hangoverSeconds = Float(ProcessInfo.processInfo.environment["HAITAKA_HANGOVER"] ?? "") ?? 0.2
     /// Silence before each span (seconds): the model's state starts from silence as in training.
-    static let leadSeconds = Double(ProcessInfo.processInfo.environment["HAITAKA_LEAD"] ?? "") ?? 0.4
+    static let leadSeconds = 0.4
     /// Silence after each span (seconds), as in evaluation: the lookahead reads silence past the last word.
-    static let tailSeconds = Double(ProcessInfo.processInfo.environment["HAITAKA_TAIL"] ?? "") ?? 0.32
+    static let tailSeconds = 0.32
 }
 var chunkSeconds = TranscribeDefaults.maxSegmentSeconds
 var kanaOutPath = ""
@@ -161,8 +160,7 @@ if chunkSeconds <= 0.0 {
     segments.append((start: 0, count: pcm.count))
 } else {
     let chunkStart = CFAbsoluteTimeGetCurrent()
-    let chunker = SpeechChunker(mergeGapSeconds: TranscribeDefaults.mergeGapSeconds, maxSegmentSeconds: Float(chunkSeconds),
-                                hangoverSeconds: TranscribeDefaults.hangoverSeconds)
+    let chunker = SpeechChunker(maxSegmentSeconds: Float(chunkSeconds))
     for span in chunker.chunk(pcm: pcm) {
         segments.append((start: span.start, count: span.end - span.start))
     }
