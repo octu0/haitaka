@@ -7,7 +7,21 @@ var wavPath = ""
 var weightsPath = ""
 var dictPath = ""
 var kanaLMPath = ""
-var chunkSeconds = 0.0
+/// Segmentation of long audio: each span is decoded on its own with silence added before and after it, as the model
+/// was trained on single utterances (decoding several sentences in one pass lets earlier ones disturb later ones).
+enum TranscribeDefaults {
+    /// Longest span (seconds); longer speech is split at its quietest window.
+    static let maxSegmentSeconds = 20.0
+    // TEMP (12-08 segmentation check): HAITAKA_MERGE_GAP / HAITAKA_HANGOVER / HAITAKA_LEAD / HAITAKA_TAIL override these.
+    static let mergeGapSeconds = Float(ProcessInfo.processInfo.environment["HAITAKA_MERGE_GAP"] ?? "") ?? 0.35
+    static let hangoverSeconds = Float(ProcessInfo.processInfo.environment["HAITAKA_HANGOVER"] ?? "") ?? 0.2
+    /// Silence before each span (seconds): the model's state starts from silence as in training.
+    static let leadSeconds = Double(ProcessInfo.processInfo.environment["HAITAKA_LEAD"] ?? "") ?? 0.4
+    /// Silence after each span (seconds), as in evaluation: the lookahead reads silence past the last word.
+    static let tailSeconds = Double(ProcessInfo.processInfo.environment["HAITAKA_TAIL"] ?? "") ?? 0.32
+}
+var chunkSeconds = TranscribeDefaults.maxSegmentSeconds
+var kanaOutPath = ""
 var maxSeconds = 0.0
 var usePostProcess = true
 
@@ -50,6 +64,11 @@ while argIdx < args.count {
             }
             argIdx += 1
         }
+    case "--kana-out":
+        if (argIdx + 1) < args.count {
+            kanaOutPath = args[argIdx + 1]
+            argIdx += 1
+        }
     case "--raw", "--no-postprocess":
         usePostProcess = false
     default:
@@ -59,7 +78,7 @@ while argIdx < args.count {
 }
 
 if wavPath.isEmpty || weightsPath.isEmpty {
-    print("Usage: transcribe -i <audio.wav> -w <weights.safetensors> [-d <dictionary text>] [--kana-lm <kana text>] [--chunk-seconds N] [--max-seconds N] [--raw]")
+    print("Usage: transcribe -i <audio.wav> -w <weights.safetensors> [-d <dictionary text>] [--kana-lm <kana text>] [--chunk-seconds N (0: one pass)] [--max-seconds N] [--kana-out <tsv>] [--raw]")
     exit(1)
 }
 
@@ -142,7 +161,8 @@ if chunkSeconds <= 0.0 {
     segments.append((start: 0, count: pcm.count))
 } else {
     let chunkStart = CFAbsoluteTimeGetCurrent()
-    let chunker = SpeechChunker(maxSegmentSeconds: Float(chunkSeconds))
+    let chunker = SpeechChunker(mergeGapSeconds: TranscribeDefaults.mergeGapSeconds, maxSegmentSeconds: Float(chunkSeconds),
+                                hangoverSeconds: TranscribeDefaults.hangoverSeconds)
     for span in chunker.chunk(pcm: pcm) {
         segments.append((start: span.start, count: span.end - span.start))
     }
@@ -166,7 +186,14 @@ let inferStart = CFAbsoluteTimeGetCurrent()
 var segIdx = 0
 while segIdx < segments.count {
     let seg = segments[segIdx]
-    let features = SpeechDataset.extractFeaturesFromPCM(pcmData: Array(pcm[seg.start..<(seg.start + seg.count)]))
+    var segmentPCM = Array(pcm[seg.start..<(seg.start + seg.count)])
+    var lead = 0
+    if 0.0 < chunkSeconds {
+        lead = Int(TranscribeDefaults.leadSeconds * 16000.0)
+        segmentPCM = [Float](repeating: 0.0, count: lead) + segmentPCM + [Float](repeating: 0.0, count: Int(TranscribeDefaults.tailSeconds * 16000.0))
+    }
+    // The gain comes from the span itself, not the added silence.
+    let features = SpeechDataset.extractFeaturesFromPCM(pcmData: segmentPCM, rmsSampleCount: seg.count, rmsOffset: lead)
     totalFrames += features.count
     if 0 < features.count {
         kanaParts.append(ctcDecoder.decode(logProbs: network.logProbs(features: features)).text)
@@ -189,6 +216,13 @@ while segIdx < segments.count {
 
 let inferElapsed = CFAbsoluteTimeGetCurrent() - inferStart
 let kanaText = kanaParts.joined()
+if kanaOutPath.isEmpty != true {
+    var lines = ""
+    for (idx, seg) in segments.enumerated() {
+        lines += String(format: "%.2f\t%.2f\t", Double(seg.start) / 16000.0, Double(seg.start + seg.count) / 16000.0) + kanaParts[idx] + "\n"
+    }
+    try? lines.write(toFile: kanaOutPath, atomically: true, encoding: .utf8)
+}
 print("")
 print("==================================================")
 print(String(format: "Kana done: %.1f s (audio %.0f s, RTF %.4f, %.0fx real time)",

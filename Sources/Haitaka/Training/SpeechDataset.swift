@@ -272,18 +272,19 @@ public final class SpeechDataset: @unchecked Sendable {
         return out
     }
 
-    /// Offline feature extraction: the gain is fixed from the RMS of the first `rmsSampleCount` samples (the whole clip
-    /// by default), then every hop is pushed through `StreamingFeatureFrontEnd`.
-    public static func extractFeaturesFromPCM(pcmData: [Float], rmsSampleCount: Int? = nil) -> [[Float]] {
+    /// Offline feature extraction: the gain is fixed from the RMS of `rmsSampleCount` samples starting at `rmsOffset`
+    /// (the whole clip by default), then every hop is pushed through `StreamingFeatureFrontEnd`.
+    public static func extractFeaturesFromPCM(pcmData: [Float], rmsSampleCount: Int? = nil, rmsOffset: Int = 0) -> [[Float]] {
         let totalSamples = pcmData.count
         if totalSamples < 400 {
             return []
         }
 
-        let rmsCount = min(totalSamples, max(1, rmsSampleCount ?? totalSamples))
+        let rmsStart = min(max(0, rmsOffset), totalSamples - 1)
+        let rmsCount = min(totalSamples - rmsStart, max(1, rmsSampleCount ?? (totalSamples - rmsStart)))
         var sumSquares: Float = 0.0
-        var rIdx = 0
-        while rIdx < rmsCount {
+        var rIdx = rmsStart
+        while rIdx < rmsStart + rmsCount {
             sumSquares += pcmData[rIdx] * pcmData[rIdx]
             rIdx += 1
         }

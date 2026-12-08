@@ -12,6 +12,10 @@ public struct SpeechChunker: Sendable {
     public let minSegmentSeconds: Float
     /// Spans longer than this (seconds) are split at the lowest-energy window.
     public let maxSegmentSeconds: Float
+    /// Non-speech time (seconds) after which a span ends.
+    public let hangoverSeconds: Float
+    /// Audio kept before a span's first and after its last speech frame (seconds).
+    public let rollSeconds: Float
     public let dspConfig: DSPConfig
 
     public struct Span: Sendable, Equatable {
@@ -27,8 +31,12 @@ public struct SpeechChunker: Sendable {
         mergeGapSeconds: Float = 0.35,
         minSegmentSeconds: Float = 0.6,
         maxSegmentSeconds: Float = 15.0,
+        hangoverSeconds: Float = 0.2,
+        rollSeconds: Float = 0.15,
         dspConfig: DSPConfig = DSPConfig()
     ) {
+        self.hangoverSeconds = hangoverSeconds
+        self.rollSeconds = rollSeconds
         self.mergeGapSeconds = mergeGapSeconds
         self.minSegmentSeconds = minSegmentSeconds
         self.maxSegmentSeconds = max(2.0, maxSegmentSeconds)
@@ -58,8 +66,8 @@ public struct SpeechChunker: Sendable {
 
         // Same state machine as VAD.segmentUtterances, inlined to apply the gain per frame.
         let minSpeechFrames = 5
-        let hangoverFrames = 20
-        let rollSamples = Int(0.15 * sampleRate)
+        let hangoverFrames = max(1, Int((hangoverSeconds * sampleRate / Float(hopSize)).rounded()))
+        let rollSamples = Int(rollSeconds * sampleRate)
         var merged: [Span] = []
         var state = VAD.State.silence
         var speechStart = 0
