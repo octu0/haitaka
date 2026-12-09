@@ -17,7 +17,8 @@ let package = Package(
         .executable(name: "pretrain", targets: ["pretrain"]),
         .executable(name: "screen", targets: ["screen"]),
         .executable(name: "segment", targets: ["segment"]),
-        .executable(name: "benchmark", targets: ["benchmark"])
+        .executable(name: "benchmark", targets: ["benchmark"]),
+        .executable(name: "HaitakaLabelUI", targets: ["HaitakaLabelUI"])
     ],
     dependencies: [
         .package(url: "https://github.com/ml-explore/mlx-swift.git", from: "0.21.0")
@@ -55,6 +56,9 @@ let package = Package(
         ),
         .executableTarget(name: "screen", dependencies: ["Haitaka"], path: "script/screen"),
         .executableTarget(name: "segment", dependencies: ["Haitaka"], path: "script/segment"),
+        // A small single-user server: the network callbacks run on the main queue, so Swift 5 checking is enough here.
+        .executableTarget(name: "HaitakaLabelUI", dependencies: ["Haitaka"], path: "Sources/HaitakaLabelUI",
+                          swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(
             name: "benchmark",
             dependencies: ["Haitaka"],
