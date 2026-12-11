@@ -481,6 +481,15 @@ case "eval":
 case "listen":
     try runListen(options: options, positional: positional)
 
+case "charctc":
+    try runCharCTC(options: options, positional: positional)
+
+case "charjoint":
+    try runCharJoint(options: options, positional: positional)
+
+case "charjoint-cpu":
+    try runCharJointCPU(options: options)
+
 default:
     fail("unknown command \(command)")
 }

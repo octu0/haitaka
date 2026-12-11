@@ -687,6 +687,35 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
         return (normed, matmul(normed, wOut) + bOut, intermediate)
     }
 
+    /// Frames for a decoder that listens [B, T, modelDim]: the mean of the residual streams after the middle layer (and
+    /// its attention blocks) and after the last layer, each RMS-normalized without a gain so both weigh the same. The
+    /// last layer is shaped by the CTC readout and repeats the kana; the middle layer keeps more of the sound. Also the
+    /// CTC logits.
+    public func listenFrames(_ features: MLXArray, frameCounts: MLXArray? = nil) -> (frames: MLXArray, logits: MLXArray) {
+        var x = matmul(features, wIn) + bIn
+        var frameMask: MLXArray? = nil
+        if let counts = frameCounts, 0 < convRight {
+            let positions = MLXArray(0..<features.shape[1]).reshaped([1, features.shape[1], 1])
+            frameMask = (positions .< counts.reshaped([-1, 1, 1])).asType(.float32)
+        }
+        let middle = max(0, layers.count / 2 - 1)
+        var middleNormed = x
+        var l = 0
+        while l < layers.count {
+            x = layers[l](x, frameMask: frameMask)
+            for block in attention where block.after == l {
+                x = block(x)
+            }
+            if l == middle {
+                middleNormed = x * rsqrt(mean(x * x, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon)
+            }
+            l += 1
+        }
+        let lastNormed = x * rsqrt(mean(x * x, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon)
+        let normed = hawkRMSNorm(x, finalNorm)
+        return ((middleNormed + lastNormed) * 0.5, matmul(normed, wOut) + bOut)
+    }
+
     /// Residual stream [B, T, modelDim] after the first `layerCount` layers.
     public func hidden(_ features: MLXArray, frameCounts: MLXArray? = nil, layerCount: Int) -> MLXArray {
         var x = matmul(features, wIn) + bIn

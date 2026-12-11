@@ -23,6 +23,9 @@ var chunkSeconds = TranscribeDefaults.maxSegmentSeconds
 var kanaOutPath = ""
 var maxSeconds = 0.0
 var usePostProcess = true
+var jointPath = ""
+var charLMPaths: [String] = []
+var threadCount = min(8, ProcessInfo.processInfo.activeProcessorCount)
 
 var argIdx = 1
 let args = CommandLine.arguments
@@ -68,6 +71,23 @@ while argIdx < args.count {
             kanaOutPath = args[argIdx + 1]
             argIdx += 1
         }
+    case "--joint":
+        if (argIdx + 1) < args.count {
+            jointPath = args[argIdx + 1]
+            argIdx += 1
+        }
+    case "--char-lm":
+        if (argIdx + 1) < args.count {
+            charLMPaths.append(args[argIdx + 1])
+            argIdx += 1
+        }
+    case "--threads":
+        if (argIdx + 1) < args.count {
+            if let v = Int(args[argIdx + 1]) {
+                threadCount = max(1, v)
+            }
+            argIdx += 1
+        }
     case "--raw", "--no-postprocess":
         usePostProcess = false
     default:
@@ -77,7 +97,7 @@ while argIdx < args.count {
 }
 
 if wavPath.isEmpty || weightsPath.isEmpty {
-    print("Usage: transcribe -i <audio.wav> -w <weights.safetensors> [-d <dictionary text>] [--kana-lm <kana text>] [--chunk-seconds N (0: one pass)] [--max-seconds N] [--kana-out <tsv>] [--raw]")
+    print("Usage: transcribe -i <audio.wav> -w <weights.safetensors> [--joint <charjoint dir> [--char-lm <text>]... [--threads N]] [-d <dictionary text>] [--kana-lm <kana text>] [--chunk-seconds N (0: one pass)] [--max-seconds N] [--kana-out <tsv>] [--raw]")
     exit(1)
 }
 
@@ -179,9 +199,95 @@ report("after model load")
 var kanaParts: [String] = []
 var totalFrames = 0
 var peakMemory = residentMemoryMB()
+
+/// Features of a segment with the lead and tail silence (the gain from the span itself).
+func segmentFeatures(_ pcm: [Float], _ seg: (start: Int, count: Int), split: Bool) -> [[Float]] {
+    var segmentPCM = Array(pcm[seg.start..<(seg.start + seg.count)])
+    var lead = 0
+    if split {
+        lead = Int(TranscribeDefaults.leadSeconds * 16000.0)
+        segmentPCM = [Float](repeating: 0.0, count: lead) + segmentPCM + [Float](repeating: 0.0, count: Int(TranscribeDefaults.tailSeconds * 16000.0))
+    }
+    return SpeechDataset.extractFeaturesFromPCM(pcmData: segmentPCM, rmsSampleCount: seg.count, rmsOffset: lead)
+}
+
+// Characters straight from the sound (`kanatext charjoint`): segments decoded in parallel, longest first.
+var jointTexts: [String]? = nil
+if jointPath.isEmpty != true {
+    guard let joint = try? CharJointNetwork(directory: jointPath) else {
+        print("Error: cannot load the charjoint model: \(jointPath)")
+        exit(1)
+    }
+    var charLM: KanaNgramLM? = nil
+    if charLMPaths.isEmpty != true {
+        let lmStart = CFAbsoluteTimeGetCurrent()
+        charLM = CharJointNetwork.characterLM(paths: charLMPaths, vocabulary: joint.vocabulary)
+        print(String(format: "Character %d-gram LM: %.1f s", KanaNgramLM.defaultOrder, CFAbsoluteTimeGetCurrent() - lmStart))
+    }
+    report("after charjoint load")
+    final class Outputs: @unchecked Sendable {
+        var texts: [String]
+        var frames = 0
+        var done = 0
+        init(count: Int) {
+            texts = [String](repeating: "", count: count)
+        }
+    }
+    let outputs = Outputs(count: segments.count)
+    let spans = segments
+    let audio = pcm
+    let split = 0.0 < chunkSeconds
+    let workers = threadCount
+    let acoustic = network
+    let order = spans.indices.sorted { spans[$0].count > spans[$1].count }
+    let lock = NSLock()
+    var nextIndex = 0
+    let jointStart = CFAbsoluteTimeGetCurrent()
+    DispatchQueue.concurrentPerform(iterations: workers) { _ in
+        while true {
+            lock.lock()
+            let k = nextIndex
+            nextIndex += 1
+            lock.unlock()
+            if spans.count <= k {
+                break
+            }
+            let index = order[k]
+            let features = segmentFeatures(audio, spans[index], split: split)
+            var text = ""
+            if 0 < features.count {
+                let listened = acoustic.listen(features: features)
+                text = joint.transcribe(frames: listened.frames, count: listened.count, lm: charLM)
+            }
+            lock.lock()
+            outputs.texts[index] = text
+            outputs.frames += features.count
+            outputs.done += 1
+            let done = outputs.done
+            lock.unlock()
+            if done % 200 == 0 || done == spans.count {
+                print(String(format: "  [%d/%d] %.1f s elapsed / memory %.0f MB", done, spans.count,
+                             CFAbsoluteTimeGetCurrent() - jointStart, residentMemoryMB()))
+            }
+        }
+    }
+    let elapsed = CFAbsoluteTimeGetCurrent() - jointStart
+    peakMemory = max(peakMemory, residentMemoryMB())
+    totalFrames = outputs.frames
+    jointTexts = outputs.texts
+    print("")
+    print("==================================================")
+    print(String(format: "Text done: %.1f s on %d threads (audio %.0f s, RTF %.4f, %.0fx real time)",
+                 elapsed, threadCount, audioSeconds, elapsed / audioSeconds, audioSeconds / elapsed))
+    print(String(format: "  Peak memory: %.0f MB", peakMemory))
+}
+
 let inferStart = CFAbsoluteTimeGetCurrent()
 
 var segIdx = 0
+if jointTexts != nil {
+    segIdx = segments.count
+}
 while segIdx < segments.count {
     let seg = segments[segIdx]
     var segmentPCM = Array(pcm[seg.start..<(seg.start + seg.count)])
@@ -213,6 +319,9 @@ while segIdx < segments.count {
 }
 
 let inferElapsed = CFAbsoluteTimeGetCurrent() - inferStart
+if let texts = jointTexts {
+    kanaParts = texts
+}
 let kanaText = kanaParts.joined()
 if kanaOutPath.isEmpty != true {
     var lines = ""
@@ -221,17 +330,19 @@ if kanaOutPath.isEmpty != true {
     }
     try? lines.write(toFile: kanaOutPath, atomically: true, encoding: .utf8)
 }
-print("")
-print("==================================================")
-print(String(format: "Kana done: %.1f s (audio %.0f s, RTF %.4f, %.0fx real time)",
-             inferElapsed, audioSeconds, inferElapsed / audioSeconds, audioSeconds / inferElapsed))
-print("  Frames: \(totalFrames), kana chars: \(kanaText.count)")
-print(String(format: "  Peak memory: %.0f MB", peakMemory))
+if jointTexts == nil {
+    print("")
+    print("==================================================")
+    print(String(format: "Kana done: %.1f s (audio %.0f s, RTF %.4f, %.0fx real time)",
+                 inferElapsed, audioSeconds, inferElapsed / audioSeconds, audioSeconds / inferElapsed))
+    print("  Frames: \(totalFrames), kana chars: \(kanaText.count)")
+    print(String(format: "  Peak memory: %.0f MB", peakMemory))
+}
 
 // Second stage: kana-to-kanji conversion, only when a dictionary is loaded.
 if 0 < kanaText.count {
     var outputParts = kanaParts
-    if 0 < kanaKanjiDict.count {
+    if 0 < kanaKanjiDict.count && jointTexts == nil {
         let stage2Start = CFAbsoluteTimeGetCurrent()
         let kanaDecoder = KanaKanjiDecoder(dictionary: kanaKanjiDict)
         var kanjiParts: [String] = []

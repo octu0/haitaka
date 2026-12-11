@@ -159,7 +159,7 @@ public struct KanaTextShape: Codable, Sendable {
 /// Splits a line into units that end at punctuation, kana and text alike. Returns nil when the two sides do not
 /// split into the same number of units (the caller keeps the line whole).
 public enum KanaTextUnits {
-    static let kanaMarks: Set<Character> = ["、", "。", "？", "！"]
+    public static let kanaMarks: Set<Character> = ["、", "。", "？", "！"]
     static let textMarks: Set<Character> = ["、", "，", "。", "．", "？", "！", "?", "!", ",", "."]
 
     public static func splitKana(_ kana: String) -> [String] {
@@ -333,8 +333,13 @@ final class MLXKanaTextCrossAttention: Module, @unchecked Sendable {
 
 /// Recurrent state of one causal Hawk layer for step-by-step decoding.
 public struct HawkStepState {
-    var h: MLXArray
-    var conv: MLXArray
+    public var h: MLXArray
+    public var conv: MLXArray
+
+    /// The states of the rows `rows` [N] Int32.
+    public func taking(_ rows: MLXArray) -> HawkStepState {
+        return HawkStepState(h: h[rows], conv: conv[rows])
+    }
 }
 
 extension MLXHawkLayer {
@@ -475,7 +480,7 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
     }
 
     /// Decoder states for `b` streams before their first step.
-    func initialStates(_ b: Int) -> [HawkStepState] {
+    public func initialStates(_ b: Int) -> [HawkStepState] {
         return decoder.map { _ in
             HawkStepState(h: MLXArray.zeros([b, shape.rnnDim]), conv: MLXArray.zeros([b, shape.convWidth - 1, shape.rnnDim]))
         }
@@ -483,8 +488,8 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
 
     /// One decoder step: token [B] → logits [B, V]. `mask` [B, 1, 1, S] selects each row's current unit; `audioMask`
     /// [B, 1, 1, F] its acoustic frames.
-    func step(_ token: MLXArray, states: inout [HawkStepState], keysValues: [(MLXArray, MLXArray)], mask: MLXArray?,
-              audioKeysValues: [(MLXArray, MLXArray)] = [], audioMask: MLXArray? = nil) -> MLXArray {
+    public func step(_ token: MLXArray, states: inout [HawkStepState], keysValues: [(MLXArray, MLXArray)], mask: MLXArray?,
+                     audioKeysValues: [(MLXArray, MLXArray)] = [], audioMask: MLXArray? = nil) -> MLXArray {
         var h = outputEmbedding[token]
         var i = 0
         while i < decoder.count {
@@ -499,6 +504,11 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
             i += 1
         }
         return matmul(hawkRMSNorm(h, decoderNorm), wOut) + bOut
+    }
+
+    /// Keys and values of each layer's frame attention for `audio` [B, F, audioDim].
+    public func audioKeysValues(_ audio: MLXArray) -> [(MLXArray, MLXArray)] {
+        return listen.map { $0.keysValues(audio) }
     }
 
     /// Greedy streaming conversion of a batch of streams. `units[b]` lists the [start, end) kana spans of row b's

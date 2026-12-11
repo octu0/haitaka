@@ -27,6 +27,10 @@ public final class HawkNetwork: @unchecked Sendable {
         public var attentionValues: [[Float]]
         /// Per attention block, the absolute position of the next frame.
         public var attentionPosition: [Int]
+        /// With `listen`: the layer whose output is kept (-1: none), its output and the last layer's, [rows, modelDim].
+        var tapLayer = -1
+        var tapped: [Float] = []
+        var last: [Float] = []
 
         init(weights: HawkWeights) {
             memory = [[Float]](repeating: [Float](repeating: 0.0, count: weights.rnnDim), count: weights.numLayers)
@@ -74,6 +78,45 @@ public final class HawkNetwork: @unchecked Sendable {
         return result
     }
 
+    /// Frames for a decoder that listens, as `MLXHawkNetwork.listenFrames`: the mean of the outputs of the middle layer
+    /// and the last layer, each RMS-normalized without a gain, [count, modelDim] row-major. Also the log-probabilities.
+    public func listen(features: [[Float]], chunkFrames: Int = 128) -> (frames: [Float], count: Int, logProbs: [[Float]]) {
+        let state = makeState()
+        state.tapLayer = max(0, weights.numLayers / 2 - 1)
+        var result: [[Float]] = []
+        result.reserveCapacity(features.count)
+        var t0 = 0
+        while t0 < features.count {
+            let t1 = min(features.count, t0 + max(1, chunkFrames))
+            result += push(Array(features[t0..<t1]), state: state)
+            t0 = t1
+        }
+        result += finish(state: state)
+        let d = weights.modelDim
+        let count = min(state.tapped.count, state.last.count) / d
+        var frames = [Float](repeating: 0.0, count: count * d)
+        var f = 0
+        while f < count {
+            var middleSq: Float = 0.0
+            var lastSq: Float = 0.0
+            var c = 0
+            while c < d {
+                middleSq += state.tapped[f * d + c] * state.tapped[f * d + c]
+                lastSq += state.last[f * d + c] * state.last[f * d + c]
+                c += 1
+            }
+            let middleScale = 0.5 / sqrtf(middleSq / Float(d) + HawkWeights.rmsNormEpsilon)
+            let lastScale = 0.5 / sqrtf(lastSq / Float(d) + HawkWeights.rmsNormEpsilon)
+            c = 0
+            while c < d {
+                frames[f * d + c] = state.tapped[f * d + c] * middleScale + state.last[f * d + c] * lastScale
+                c += 1
+            }
+            f += 1
+        }
+        return (frames, count, result)
+    }
+
     /// Feeds feature frames and returns log-probabilities for the frames whose right context is complete.
     /// With lookahead the output lags the input by `weights.lookaheadFrames`; `finish` drains the rest.
     public func push(_ features: [[Float]], state: State) -> [[Float]] {
@@ -106,7 +149,13 @@ public final class HawkNetwork: @unchecked Sendable {
             state.convBuffer[l] += [Float](repeating: 0.0, count: w.convRight * w.rnnDim)
             x = produce(layer: l, state: state)
             x = attendAfter(layer: l, input: x, state: state)
+            if l == state.tapLayer {
+                state.tapped += x
+            }
             l += 1
+        }
+        if 0 <= state.tapLayer {
+            state.last += x
         }
         return logSoftmaxRows(readout(x))
     }
@@ -130,7 +179,13 @@ public final class HawkNetwork: @unchecked Sendable {
             ingest(layer: l, input: x, state: state)
             x = produce(layer: l, state: state)
             x = attendAfter(layer: l, input: x, state: state)
+            if l == state.tapLayer {
+                state.tapped += x
+            }
             l += 1
+        }
+        if 0 <= state.tapLayer {
+            state.last += x
         }
         return readout(x)
     }
