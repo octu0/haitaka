@@ -2,9 +2,9 @@ import Foundation
 
 /// Errata of training labels, one decision per training segment, kept as a tab-separated file:
 /// `path<TAB>decision<TAB>text<TAB>note<TAB>original` after a header line. `keep` confirms the label, `fix` replaces it
-/// with `text` (empty: the segment holds no speech), `drop` removes the segment from training. `original` is the label
-/// the decision was made on; a decision applies only while the segment still has that label, so a segment cut again
-/// under the same path is not changed by a stale entry. Tabs and line breaks inside fields are written as spaces.
+/// with `text` (empty: the segment holds no speech), `drop` marks speech that cannot be labeled. `original` is the label
+/// the decision was made on. The decisions are written back to the source subtitles,
+/// not applied in training. Tabs and line breaks inside fields are written as spaces.
 public struct LabelErrata: Sendable, Equatable {
     public enum Decision: String, Sendable, CaseIterable {
         case keep
@@ -94,22 +94,6 @@ public struct LabelErrata: Sendable, Equatable {
             }
         }
         return text
-    }
-
-    /// The label a segment trains with: the fixed text for `fix`, nil for `drop`, the label itself otherwise or when
-    /// the entry was made on another label.
-    public func applied(path: String, label: String) -> String? {
-        guard let e = entries[path], e.original.isEmpty || e.original == label else {
-            return label
-        }
-        switch e.decision {
-        case .keep:
-            return label
-        case .fix:
-            return e.text
-        case .drop:
-            return nil
-        }
     }
 
     /// Writes the file atomically.

@@ -30,20 +30,4 @@ final class LabelErrataTests: XCTestCase {
         let loaded = LabelErrata.load(path: path)
         XCTAssertEqual(Array(loaded.entries.keys), ["/b.wav"])
     }
-
-    /// Decisions apply only to the label they were made on: fix replaces, drop removes, keep and stale entries keep.
-    func testAppliedOnlyToTheOriginalLabel() {
-        let errata = LabelErrata(entries: [
-            LabelErrata.Entry(path: "/f.wav", decision: .fix, text: "節約を", original: "スイッチー役を"),
-            LabelErrata.Entry(path: "/e.wav", decision: .fix, text: "", original: "黒、白"),
-            LabelErrata.Entry(path: "/d.wav", decision: .drop, original: "あ"),
-            LabelErrata.Entry(path: "/k.wav", decision: .keep, original: "はい"),
-        ])
-        XCTAssertEqual(errata.applied(path: "/f.wav", label: "スイッチー役を"), "節約を")
-        XCTAssertEqual(errata.applied(path: "/f.wav", label: "別の発話"), "別の発話")
-        XCTAssertEqual(errata.applied(path: "/e.wav", label: "黒、白"), "")
-        XCTAssertNil(errata.applied(path: "/d.wav", label: "あ"))
-        XCTAssertEqual(errata.applied(path: "/k.wav", label: "はい"), "はい")
-        XCTAssertEqual(errata.applied(path: "/none.wav", label: "そのまま"), "そのまま")
-    }
 }
