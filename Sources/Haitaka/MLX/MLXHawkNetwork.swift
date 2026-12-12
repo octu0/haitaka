@@ -862,3 +862,66 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
         )
     }
 }
+
+extension MLXHawkNetwork {
+    /// The listen frames' inputs below layer `first` (> the middle layer, `listenFrames`): the residual stream entering
+    /// layer `first`, the middle layer's normalized output and the frame mask. For training the layers from `first` on.
+    public func listenLower(_ features: MLXArray, frameCounts: MLXArray?, first: Int) -> (x: MLXArray, middle: MLXArray, frameMask: MLXArray?) {
+        var x = matmul(features, wIn) + bIn
+        var frameMask: MLXArray? = nil
+        if let counts = frameCounts, 0 < convRight {
+            let positions = MLXArray(0..<features.shape[1]).reshaped([1, features.shape[1], 1])
+            frameMask = (positions .< counts.reshaped([-1, 1, 1])).asType(.float32)
+        }
+        let middle = max(0, layers.count / 2 - 1)
+        precondition(middle < first, "the trained layers must start above the middle layer")
+        var middleNormed = x
+        var l = 0
+        while l < first {
+            x = layers[l](x, frameMask: frameMask)
+            for block in attention where block.after == l {
+                x = block(x)
+            }
+            if l == middle {
+                middleNormed = x * rsqrt(mean(x * x, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon)
+            }
+            l += 1
+        }
+        return (x, middleNormed, frameMask)
+    }
+
+    /// CTC logits of the last layer's output.
+    public func readout(_ x: MLXArray) -> MLXArray {
+        return matmul(hawkRMSNorm(x, finalNorm), wOut) + bOut
+    }
+}
+
+/// The acoustic model's layers from `first` on (the same layer objects, so training them trains the network), for
+/// training them with a model that listens. See `MLXHawkNetwork.listenLower`.
+public final class MLXHawkTop: Module, @unchecked Sendable {
+    public var layers: [MLXHawkLayer]
+    public var attention: [MLXHawkAttentionLayer]
+    let first: Int
+
+    public init(network: MLXHawkNetwork, first: Int) {
+        self.first = first
+        layers = Array(network.layers[first...])
+        attention = network.attention.filter { first <= $0.after }
+        super.init()
+    }
+
+    /// (listen frames, last-layer output) from `listenLower`'s output.
+    public func callAsFunction(_ x: MLXArray, middle: MLXArray, frameMask: MLXArray?) -> (frames: MLXArray, last: MLXArray) {
+        var h = x
+        var i = 0
+        while i < layers.count {
+            h = layers[i](h, frameMask: frameMask)
+            for block in attention where block.after == first + i {
+                h = block(h)
+            }
+            i += 1
+        }
+        let lastNormed = h * rsqrt(mean(h * h, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon)
+        return ((middle + lastNormed) * 0.5, h)
+    }
+}

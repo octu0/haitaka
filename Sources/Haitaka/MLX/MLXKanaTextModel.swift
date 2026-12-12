@@ -516,8 +516,7 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
     /// its text ends in more copies of a span than its kana has anywhere (at least two): the extra copies are dropped
     /// and the unit ends there. With `audio` [B, F, audioDim], every unit also listens to its row's frames
     /// (`frameCounts` long).
-    public func greedy(_ source: MLXArray, units: [[Range<Int>]], audio: MLXArray? = nil,
-                       frameCounts: [Int] = []) -> (units: [[[Int]]], cut: Int) {
+    public func greedy(_ source: MLXArray, units: [[Range<Int>]]) -> (units: [[[Int]]], cut: Int) {
         let b = source.dim(0)
         let s = source.dim(1)
         let sourceIds = source.asArray(Int32.self).map { Int($0) }
@@ -528,15 +527,6 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
         let memory = encode(source)
         let kv = cross.map { $0.keysValues(memory) }
         eval(memory)
-        var audioKV: [(MLXArray, MLXArray)] = []
-        var audioMask: MLXArray? = nil
-        if let audio, 0 < shape.audioDim {
-            audioKV = listen.map { $0.keysValues(audio) }
-            audioMask = Self.paddingMask(frameCounts, width: audio.dim(1))
-            for (k, v) in audioKV {
-                eval(k, v)
-            }
-        }
         var states = initialStates(b)
         var unitIndex = [Int](repeating: 0, count: b)
         var produced = [Int](repeating: 0, count: b)
@@ -559,8 +549,7 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
                 r += 1
             }
             let mask = MLXArray(maskValues, [b, 1, 1, s])
-            let logits = step(MLXArray(token), states: &states, keysValues: kv, mask: mask, audioKeysValues: audioKV,
-                              audioMask: audioMask)
+            let logits = step(MLXArray(token), states: &states, keysValues: kv, mask: mask)
             let next = argMax(logits, axis: -1).asArray(Int32.self)
             for state in states {
                 eval(state.h, state.conv)
@@ -595,27 +584,14 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
         return (units: outputs, cut: cut)
     }
 
-    /// Greedy decoding of one utterance per row, the state starting fresh. `source` [B, S] holds the recognized kana
-    /// (`sourceCounts` long) when the model reads kana; `audio` [B, F, audioDim] the acoustic frames (`frameCounts`
-    /// long) when it listens. Each row stops at `eos`, after `limits[r]` characters, or when its text ends in more
-    /// copies of a span than `allowed[r]` allows (`KanaTextRepetition.exceeds`; the extra copies are dropped).
-    public func greedyUtterances(source: MLXArray?, sourceCounts: [Int], audio: MLXArray?, frameCounts: [Int],
-                                 limits: [Int], allowed: [Int]) -> (texts: [[Int]], cut: Int) {
+    /// Greedy decoding of one utterance per row from the frames `audio` [B, F, audioDim] (`frameCounts` long), the
+    /// state starting fresh. Each row stops at `eos`, after `limits[r]` characters, or when its text ends in more copies
+    /// of a span than `allowed[r]` allows (`KanaTextRepetition.exceeds`; the extra copies are dropped).
+    public func greedyUtterances(audio: MLXArray, frameCounts: [Int], limits: [Int], allowed: [Int]) -> (texts: [[Int]], cut: Int) {
         let b = limits.count
-        var kv: [(MLXArray, MLXArray)] = []
-        var mask: MLXArray? = nil
-        if let source, shape.kanaInput {
-            let memory = encode(source)
-            kv = cross.map { $0.keysValues(memory) }
-            mask = Self.paddingMask(sourceCounts, width: source.dim(1))
-        }
-        var audioKV: [(MLXArray, MLXArray)] = []
-        var audioMask: MLXArray? = nil
-        if let audio, 0 < shape.audioDim {
-            audioKV = listen.map { $0.keysValues(audio) }
-            audioMask = Self.paddingMask(frameCounts, width: audio.dim(1))
-        }
-        for (k, v) in kv + audioKV {
+        let audioKV = listen.map { $0.keysValues(audio) }
+        let audioMask = Self.paddingMask(frameCounts, width: audio.dim(1))
+        for (k, v) in audioKV {
             eval(k, v)
         }
         var states = initialStates(b)
@@ -624,7 +600,7 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
         var cut = 0
         var token = [Int32](repeating: Int32(KanaTextVocabulary.bos), count: b)
         while done.contains(false) {
-            let logits = step(MLXArray(token), states: &states, keysValues: kv, mask: mask, audioKeysValues: audioKV,
+            let logits = step(MLXArray(token), states: &states, keysValues: [], mask: nil, audioKeysValues: audioKV,
                               audioMask: audioMask)
             let next = argMax(logits, axis: -1).asArray(Int32.self)
             for state in states {

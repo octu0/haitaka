@@ -154,23 +154,6 @@ final class KanaTextModelTests: XCTestCase {
         XCTAssertLessThan(abs(heard - expected).max().item(Float.self), 1e-5)
     }
 
-    /// Unit-by-unit conversion with a zero-initialized frame attention gives the kana model's units.
-    func testUnitGreedyWithZeroListenMatchesTheKanaModel() {
-        let kanaOnly = MLXKanaTextModel(shape: smallShape(), inputVocabulary: 11, outputVocabulary: 13)
-        var listening = smallShape()
-        listening.audioDim = 7
-        let both = MLXKanaTextModel(shape: listening, inputVocabulary: 11, outputVocabulary: 13)
-        let own = Dictionary(uniqueKeysWithValues: both.parameters().flattened())
-        let shared = Dictionary(uniqueKeysWithValues: kanaOnly.parameters().flattened()).filter { own[$0.key]?.shape == $0.value.shape }
-        both.update(parameters: ModuleParameters.unflattened(shared))
-        let source = MLXArray([4, 5, 6, 7, 8, 4, 0, 0] as [Int32], [2, 4])
-        let units: [[Range<Int>]] = [[0..<2, 2..<4], [0..<2]]
-        let expected = kanaOnly.greedy(source, units: units)
-        let heard = both.greedy(source, units: units, audio: MLXRandom.normal([2, 6, 7]), frameCounts: [6, 4])
-        XCTAssertEqual(heard.units, expected.units)
-        XCTAssertEqual(heard.cut, expected.cut)
-    }
-
     /// Listening only: stepping one character at a time matches teacher forcing, and padded frames are ignored.
     func testListenStepDecodingMatchesTeacherForcedDecoding() {
         var shape = smallShape()

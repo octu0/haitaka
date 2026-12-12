@@ -57,7 +57,7 @@ func runCharCTC(options: [String: [String]], positional: [String]) throws {
         fail("kanatext charctc: training needs one train manifest")
     }
     Device.setDefault(device: .gpu)
-    MLX.GPU.set(cacheLimit: ListenDefaults.cacheLimitBytes)
+    MLX.GPU.set(cacheLimit: SpeechDefaults.cacheLimitBytes)
     MLXRandom.seed(Defaults.seed)
 
     let weights = try HawkWeights.load(from: URL(fileURLWithPath: acousticPath))
@@ -87,7 +87,7 @@ func runCharCTC(options: [String: [String]], positional: [String]) throws {
         return (frames, mask)
     }
 
-    let evalSets = (options["--eval"] ?? []).map { (name: (($0 as NSString).lastPathComponent as NSString).deletingPathExtension, samples: readListenSamples($0)) }
+    let evalSets = (options["--eval"] ?? []).map { (name: (($0 as NSString).lastPathComponent as NSString).deletingPathExtension, samples: readSpeechSamples($0)) }
     func evaluateAll(_ dir: String) throws -> Double {
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         var selection = 0.0
@@ -95,8 +95,8 @@ func runCharCTC(options: [String: [String]], positional: [String]) throws {
             var rows: [String] = []
             var errors = 0
             var total = 0
-            for batch in listenBatches(set.samples) {
-                let (features, counts) = listenPadded(listenFeatures(set.samples, batch, augmenter: nil))
+            for batch in speechBatches(set.samples) {
+                let (features, counts) = speechPadded(speechFeatures(set.samples, batch, augmenter: nil))
                 let (frames, mask) = adapterInputs(features, counts)
                 let texts = charGreedy(adapter(frames, mask: mask), counts: counts, vocabulary)
                 var i = 0
@@ -138,11 +138,11 @@ func runCharCTC(options: [String: [String]], positional: [String]) throws {
         noiseBank = try NoiseBank(manifestPath: bankPath)
     }
     let augmenter = FeatureAugmenter(noiseBank: noiseBank)
-    let loaded = readListenSamples(positional[0])
+    let loaded = readSpeechSamples(positional[0])
     let samples = loaded.filter { s in
-        s.text.isEmpty != true && Double(s.text.count) <= ListenDefaults.maxCharsPerFrame * Double(s.frames)
+        s.text.isEmpty != true && Double(s.text.count) <= SpeechDefaults.maxCharsPerFrame * Double(s.frames)
     }
-    var batches = listenBatches(samples)
+    var batches = speechBatches(samples)
     let totalSteps = epochs * batches.count
     let warmupSteps = CharCTCDefaults.warmupSteps(total: totalSteps)
     print("train \(samples.count) utterances (\(loaded.count - samples.count) dropped), \(batches.count) batches per epoch, \(totalSteps) steps, warmup \(warmupSteps)")
@@ -163,8 +163,8 @@ func runCharCTC(options: [String: [String]], positional: [String]) throws {
         augmenter.epochSalt = UInt64(ep)
         batches.shuffle(using: &order)
         var lossSum: Float = 0.0
-        let prefetch = ListenFeatures(count: 0)
-        prefetch.items = listenFeatures(samples, batches[0], augmenter: augmenter)
+        let prefetch = SpeechFeatures(count: 0)
+        prefetch.items = speechFeatures(samples, batches[0], augmenter: augmenter)
         var bi = 0
         while bi < batches.count {
             let current = prefetch.items
@@ -173,11 +173,11 @@ func runCharCTC(options: [String: [String]], positional: [String]) throws {
                 let upcoming = batches[bi + 1]
                 group.enter()
                 DispatchQueue.global().async {
-                    prefetch.items = listenFeatures(samples, upcoming, augmenter: augmenter)
+                    prefetch.items = speechFeatures(samples, upcoming, augmenter: augmenter)
                     group.leave()
                 }
             }
-            let (features, counts) = listenPadded(current)
+            let (features, counts) = speechPadded(current)
             let (frames, mask) = adapterInputs(features, counts)
             let targets = batches[bi].map { vocabulary.encodeOutput(samples[$0].text) }
             let ext = MLXCTCLoss.ExtendedTargets(targetsBatch: targets, frameCounts: counts, blankId: KanaTextVocabulary.pad)
@@ -190,7 +190,7 @@ func runCharCTC(options: [String: [String]], positional: [String]) throws {
             optimizer.update(model: adapter, gradients: clipped)
             eval(adapter, optimizer, loss)
             lossSum += loss[0].item(Float.self)
-            if step % ListenDefaults.logEvery == 0 {
+            if step % SpeechDefaults.logEvery == 0 {
                 print(String(format: "  step %d: loss %.4f (%.0f s into the epoch, peak %d MB)", step, lossSum / Float(bi + 1),
                              CFAbsoluteTimeGetCurrent() - start, MLX.GPU.peakMemory >> 20))
             }

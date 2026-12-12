@@ -9,7 +9,12 @@ import MLXOptimizers
 // a decoder (the kanatext decoder without its kana encoder) writes the utterance one character at a time, attending to
 // the adapter output pooled over 2 frames with sinusoidal positions.
 //   kanatext charjoint --acoustic <weights.safetensors> --init <kanatext dir> --adapter <charctc dir> --out <dir>
-//                      [-e epochs] [--weights <charjoint dir>] [--noise-bank <jsonl>] [--eval <manifest.jsonl>]... [<train manifest.jsonl>]
+//                      [-e epochs] [--weights <charjoint dir>] [--tune-layers N --english-dict <cmudict>] [--noise-bank <jsonl>]
+//                      [--eval <manifest.jsonl>]... [<train manifest.jsonl>]
+// --tune-layers trains the acoustic model's top N layers too (at `acousticRate`, keeping its kana CTC loss). Each saved
+// directory also holds the acoustic model (acoustic.safetensors), so with the character LM text (char_lm*.txt) it is a
+// model directory for transcribe. With --english-dict, evaluation also reports the
+// acoustic model's greedy kana CER.
 // The adapter starts from a charctc run, the decoder from the kanatext decoder (its frame attention from zero, so it
 // starts as the kanatext language model). Evaluation decodes greedily, the decoder stopping at eos, after twice the
 // CTC characters plus 8, or on repetition, and by joint CTC/attention beam search (`jointBeam`). Writes fileId, reference and output per utterance to
@@ -23,15 +28,24 @@ enum CharJointDefaults {
     static let smoothing: Float = 0.1
     static let framePool = 2
     static let positionScale: Float = 0.15
+    /// With --tune-layers: the acoustic model's learning rate (its training peak, 0.864 / width, over 10) and the weight
+    /// of its kana CTC loss, kept so that the hearing does not drift.
+    static func acousticRate(width: Int) -> Float {
+        return 0.0864 / Float(width)
+    }
+    static let kanaWeight: Float = 0.3
 }
 
 final class MLXCharJoint: Module, @unchecked Sendable {
     var adapter: MLXCharAdapter
     var decoder: MLXKanaTextModel
+    /// The acoustic model's trained top layers (empty: frozen).
+    var top: [MLXHawkTop]
 
-    init(adapter: MLXCharAdapter, decoder: MLXKanaTextModel) {
+    init(adapter: MLXCharAdapter, decoder: MLXKanaTextModel, top: [MLXHawkTop]) {
         self.adapter = adapter
         self.decoder = decoder
+        self.top = top
         super.init()
     }
 
@@ -44,7 +58,7 @@ final class MLXCharJoint: Module, @unchecked Sendable {
             padded = concatenated([hidden, MLXArray.zeros([hidden.dim(0), width * pool - hidden.dim(1), hidden.dim(2)])], axis: 1)
         }
         var out = padded[0..., 0 ..< (width * pool)].reshaped([hidden.dim(0), width, pool, hidden.dim(2)]).mean(axis: 2)
-        out = out + listenPositions(frames: width, dim: hidden.dim(2)) * CharJointDefaults.positionScale
+        out = out + framePositions(frames: width, dim: hidden.dim(2)) * CharJointDefaults.positionScale
         return (out, counts.map { min(width, max(1, ($0 + pool - 1) / pool)) })
     }
 }
@@ -68,7 +82,7 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
         fail("kanatext charjoint: training needs one train manifest")
     }
     Device.setDefault(device: .gpu)
-    MLX.GPU.set(cacheLimit: ListenDefaults.cacheLimitBytes)
+    MLX.GPU.set(cacheLimit: SpeechDefaults.cacheLimitBytes)
     MLXRandom.seed(Defaults.seed)
 
     let weights = try HawkWeights.load(from: URL(fileURLWithPath: acousticPath))
@@ -79,9 +93,14 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
     var decoderShape = try JSONDecoder().decode(KanaTextShape.self, from: Data(contentsOf: URL(fileURLWithPath: initDir + "/shape.json")))
     decoderShape.kanaInput = false
     decoderShape.audioDim = adapterShape.modelDim
+    let tuneLayers = Int(options["--tune-layers"]?.first ?? "") ?? 0
+    var top: [MLXHawkTop] = []
+    if 0 < tuneLayers {
+        top = [MLXHawkTop(network: acoustic, first: acoustic.numLayers - tuneLayers)]
+    }
     let model = MLXCharJoint(adapter: MLXCharAdapter(shape: adapterShape),
                              decoder: MLXKanaTextModel(shape: decoderShape, inputVocabulary: vocabulary.input.count,
-                                                       outputVocabulary: vocabulary.output.count))
+                                                       outputVocabulary: vocabulary.output.count), top: top)
     let current = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
     var loaded: [(String, MLXArray)] = []
     for (k, v) in try loadArrays(url: URL(fileURLWithPath: adapterDir + "/weights.safetensors")) where current["adapter." + k]?.shape == v.shape {
@@ -92,21 +111,57 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
     }
     if let trained = options["--weights"]?.first {
         loaded = []
-        for (k, v) in try loadArrays(url: URL(fileURLWithPath: trained + "/weights.safetensors")) where current[k]?.shape == v.shape {
+        for (k, v) in try loadArrays(url: URL(fileURLWithPath: trained + "/weights.safetensors")) where current[k]?.shape == v.shape && k.hasPrefix("top.") != true {
             loaded.append((k, v))
         }
     }
     model.update(parameters: ModuleParameters.unflattened(loaded))
     eval(model)
     let parameterCount = current.values.reduce(0) { $0 + $1.size }
-    print("charjoint: \(parameterCount) parameters, \(loaded.count) of \(current.count) arrays from \(adapterDir) and \(initDir); acoustic \(acousticPath) (\(acoustic.modelDim) wide, frozen); CTC weight \(CharJointDefaults.ctcWeight)")
-
-    func inputs(_ features: MLXArray, _ counts: [Int]) -> (MLXArray, MLXArray) {
-        let (frames, _) = acoustic.listenFrames(features, frameCounts: MLXArray(counts.map { Int32($0) }))
-        eval(frames)
-        let mask = MLXCharAdapter.windowMask(frames: frames.dim(1), counts: counts, past: adapterShape.pastFrames, future: adapterShape.futureFrames)
-        return (frames, mask)
+    print("charjoint: \(parameterCount) parameters, \(loaded.count) of \(current.count) arrays from \(adapterDir) and \(initDir); acoustic \(acousticPath) (\(acoustic.modelDim) wide, top \(tuneLayers) layers trained); CTC weight \(CharJointDefaults.ctcWeight)")
+    let kanaVocabulary = weights.vocabulary
+    var converter: KanjiConverter? = nil
+    if let dictPath = options["--english-dict"]?.first, let english = try? EnglishPronunciations(contentsOfFile: dictPath) {
+        converter = KanjiConverter(english: english)
     }
+    if 0 < tuneLayers && converter == nil {
+        fail("kanatext charjoint: --tune-layers needs --english-dict <cmudict> for the kana targets")
+    }
+
+    func inputs(_ features: MLXArray, _ counts: [Int]) -> (MLXArray, MLXArray, MLXArray) {
+        let (frames, kanaLogits) = acoustic.listenFrames(features, frameCounts: MLXArray(counts.map { Int32($0) }))
+        eval(frames, kanaLogits)
+        let mask = MLXCharAdapter.windowMask(frames: frames.dim(1), counts: counts, past: adapterShape.pastFrames, future: adapterShape.futureFrames)
+        return (frames, mask, kanaLogits)
+    }
+    /// Greedy CTC kana of the acoustic model.
+    func greedyKana(_ logits: MLXArray, counts: [Int]) -> [String] {
+        let best = argMax(logits, axis: -1)
+        eval(best)
+        let width = logits.dim(1)
+        let ids = best.asArray(Int32.self)
+        var out: [String] = []
+        var r = 0
+        while r < counts.count {
+            var text = ""
+            var previous: Int32 = -1
+            var t = 0
+            while t < counts[r] {
+                let id = ids[r * width + t]
+                if id != previous && id != Int32(TextVocabulary.padId) {
+                    if let kanaVocabulary {
+                        text.append(kanaVocabulary.char(for: Int(id)))
+                    }
+                }
+                previous = id
+                t += 1
+            }
+            out.append(text)
+            r += 1
+        }
+        return out
+    }
+    let kanaMarks: Set<Character> = ["、", "。", "？", "！", "?", "!"]
 
     var charLM: KanaNgramLM? = nil
     if let paths = options["--char-lm"] {
@@ -125,7 +180,7 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
         print(String(format: "character %d-gram LM from %d lines (%.0f s), weight %.2f, bonus %.2f", KanaNgramLM.defaultOrder, lines.count,
                      CFAbsoluteTimeGetCurrent() - start, JointBeamDefaults.lmWeight, JointBeamDefaults.lengthBonus))
     }
-    let evalSets = (options["--eval"] ?? []).map { (name: (($0 as NSString).lastPathComponent as NSString).deletingPathExtension, samples: readListenSamples($0)) }
+    let evalSets = (options["--eval"] ?? []).map { (name: (($0 as NSString).lastPathComponent as NSString).deletingPathExtension, samples: readSpeechSamples($0)) }
     func evaluateAll(_ dir: String, beam: Bool) throws -> Double {
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         var selection = 0.0
@@ -138,9 +193,21 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
             var ctcErrors = 0
             var total = 0
             var cut = 0
-            for batch in listenBatches(set.samples) {
-                let (features, counts) = listenPadded(listenFeatures(set.samples, batch, augmenter: nil))
-                let (frames, mask) = inputs(features, counts)
+            var kanaErrors = 0
+            var kanaTotal = 0
+            for batch in speechBatches(set.samples) {
+                let (features, counts) = speechPadded(speechFeatures(set.samples, batch, augmenter: nil))
+                let (frames, mask, kanaLogits) = inputs(features, counts)
+                if let converter {
+                    let kana = greedyKana(kanaLogits, counts: counts)
+                    var k = 0
+                    while k < batch.count {
+                        let ref = Array(converter.convertToHiragana(set.samples[batch[k]].text).filter { kanaMarks.contains($0) != true })
+                        kanaErrors += editDistance(Array(kana[k].filter { kanaMarks.contains($0) != true }), ref)
+                        kanaTotal += ref.count
+                        k += 1
+                    }
+                }
                 let hidden = model.adapter.hidden(frames, mask: mask)
                 let ctcTexts = charGreedy(model.adapter.logits(hidden), counts: counts, vocabulary)
                 let (audio, audioCounts) = MLXCharJoint.pooled(hidden, counts: counts)
@@ -148,7 +215,7 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
                 let ctcIds = ctcTexts.map { vocabulary.encodeOutput($0) }
                 let limits = ctcIds.map { 2 * $0.count + 8 }
                 let allowed = ctcIds.map { max(2, KanaTextRepetition.longest($0)) }
-                let result = model.decoder.greedyUtterances(source: nil, sourceCounts: [], audio: audio, frameCounts: audioCounts,
+                let result = model.decoder.greedyUtterances(audio: audio, frameCounts: audioCounts,
                                                             limits: limits, allowed: allowed)
                 cut += result.cut
                 var beamTexts: [String] = []
@@ -179,8 +246,8 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
             try rows.joined(separator: "\n").appending("\n").write(toFile: dir + "/outputs_\(set.name).tsv", atomically: true, encoding: .utf8)
             try ctcRows.joined(separator: "\n").appending("\n").write(toFile: dir + "/ctc_\(set.name).tsv", atomically: true, encoding: .utf8)
             var cer = 100.0 * Double(errors) / Double(max(1, total))
-            print(String(format: "  %@: CER %.2f%% (decoder, %d cut) / %.2f%% (CTC) (%d utterances)", set.name, cer, cut,
-                         100.0 * Double(ctcErrors) / Double(max(1, total)), set.samples.count))
+            print(String(format: "  %@: CER %.2f%% (decoder, %d cut) / %.2f%% (CTC) (%d utterances); acoustic greedy kana CER %.2f%%", set.name, cer, cut,
+                         100.0 * Double(ctcErrors) / Double(max(1, total)), set.samples.count, 100.0 * Double(kanaErrors) / Double(max(1, kanaTotal))))
             if beam {
                 try beamRows.joined(separator: "\n").appending("\n").write(toFile: dir + "/beam_\(set.name).tsv", atomically: true, encoding: .utf8)
                 print(String(format: "  %@: CER %.2f%% (joint beam %d, CTC weight %.2f)", set.name, 100.0 * Double(beamErrors) / Double(max(1, total)),
@@ -203,6 +270,7 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
         try JSONEncoder().encode(adapterShape).write(to: URL(fileURLWithPath: dir + "/adapter_shape.json"))
         try JSONEncoder().encode(decoderShape).write(to: URL(fileURLWithPath: dir + "/decoder_shape.json"))
         try JSONEncoder().encode(vocabulary).write(to: URL(fileURLWithPath: dir + "/vocabulary.json"))
+        try acoustic.exportWeights(vocabulary: kanaVocabulary).save(to: URL(fileURLWithPath: dir + "/acoustic.safetensors"))
     }
     if epochs == 0 {
         _ = try evaluateAll(outDir + "/ep0", beam: true)
@@ -214,30 +282,62 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
         noiseBank = try NoiseBank(manifestPath: bankPath)
     }
     let augmenter = FeatureAugmenter(noiseBank: noiseBank)
-    let all = readListenSamples(positional[0])
+    let all = readSpeechSamples(positional[0])
     let samples = all.filter { s in
-        s.text.isEmpty != true && Double(s.text.count) <= ListenDefaults.maxCharsPerFrame * Double(s.frames)
+        s.text.isEmpty != true && Double(s.text.count) <= SpeechDefaults.maxCharsPerFrame * Double(s.frames)
     }
-    var batches = listenBatches(samples)
+    var batches = speechBatches(samples)
     let totalSteps = epochs * batches.count
     let warmupSteps = CharCTCDefaults.warmupSteps(total: totalSteps)
     print("train \(samples.count) utterances (\(all.count - samples.count) dropped), \(batches.count) batches per epoch, \(totalSteps) steps, warmup \(warmupSteps)")
+    var kanaTargets: [[Int]] = []
+    if 0 < tuneLayers, let converter, let kanaVocabulary {
+        final class Targets: @unchecked Sendable {
+            var items: [[Int]]
+            init(count: Int) {
+                items = [[Int]](repeating: [], count: count)
+            }
+        }
+        let buffer = Targets(count: samples.count)
+        DispatchQueue.concurrentPerform(iterations: 16) { worker in
+            var i = worker
+            while i < samples.count {
+                buffer.items[i] = kanaVocabulary.textToIds(converter.convertToHiragana(samples[i].text))
+                i += 16
+            }
+        }
+        kanaTargets = buffer.items
+        print(String(format: "acoustic top %d layers at %.2e, kana CTC weight %.2f", tuneLayers, CharJointDefaults.acousticRate(width: acoustic.modelDim),
+                     CharJointDefaults.kanaWeight))
+    }
 
     let optimizer = ArrayLRAdam(learningRate: CharJointDefaults.lrMax, betas: (0.9, 0.98), eps: 1e-9)
     let scheduler = CosineLRScheduler(lrMax: CharJointDefaults.lrMax, lrMin: 0.0)
-    // a: frames, window mask, previous, targets, audio mask, then the CTC targets.
+    let acousticOptimizer = ArrayLRAdam(learningRate: CharJointDefaults.acousticRate(width: acoustic.modelDim), betas: (0.9, 0.98), eps: 1e-9)
+    // a: frames, window mask, previous, targets, audio mask, the CTC targets (7), then with tuned layers the residual
+    // stream entering them, the middle layer's output, the frame mask and the kana CTC targets (7).
     let lossAndGrad = valueAndGrad(model: model) { (m: MLXCharJoint, a: [MLXArray]) -> [MLXArray] in
-        let hidden = m.adapter.hidden(a[0], mask: a[1])
+        var frames = a[0]
+        var kana = MLXArray(Float(0.0))
+        if let tuned = m.top.first {
+            let (listened, last) = tuned(a[12], middle: a[13], frameMask: a[14])
+            frames = listened
+            let kanaExt = MLXCTCLoss.ExtendedTargets(extTargets: a[15], skipMask: a[16], validMask: a[17], finalIndex1: a[18],
+                                                     finalIndex2: a[19], hasSecondFinal: a[20], inputLengths: a[21])
+            kana = MLXCTCLoss.loss(logits: acoustic.readout(last), targets: kanaExt)
+        }
+        let hidden = m.adapter.hidden(frames, mask: a[1])
         let ext = MLXCTCLoss.ExtendedTargets(extTargets: a[5], skipMask: a[6], validMask: a[7], finalIndex1: a[8],
                                              finalIndex2: a[9], hasSecondFinal: a[10], inputLengths: a[11])
         let ctc = MLXCTCLoss.loss(logits: m.adapter.logits(hidden), targets: ext)
         let pool = CharJointDefaults.framePool
         let width = a[4].dim(3)
         var audio = hidden[0..., 0 ..< (width * pool)].reshaped([hidden.dim(0), width, pool, hidden.dim(2)]).mean(axis: 2)
-        audio = audio + listenPositions(frames: width, dim: hidden.dim(2)) * CharJointDefaults.positionScale
+        audio = audio + framePositions(frames: width, dim: hidden.dim(2)) * CharJointDefaults.positionScale
         let logits = m.decoder.decode(a[2], memory: nil, mask: nil, audio: audio, audioMask: a[4])
         let attention = MLXKanaTextModel.loss(logits: logits, targets: a[3], smoothing: CharJointDefaults.smoothing)
-        return [CharJointDefaults.ctcWeight * ctc + (1.0 - CharJointDefaults.ctcWeight) * attention, ctc, attention]
+        return [CharJointDefaults.ctcWeight * ctc + (1.0 - CharJointDefaults.ctcWeight) * attention + CharJointDefaults.kanaWeight * kana,
+                ctc, attention, kana]
     }
     var order = SplitMix64(seed: Defaults.seed)
     var step = 0
@@ -249,8 +349,9 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
         batches.shuffle(using: &order)
         var ctcSum: Float = 0.0
         var attentionSum: Float = 0.0
-        let prefetch = ListenFeatures(count: 0)
-        prefetch.items = listenFeatures(samples, batches[0], augmenter: augmenter)
+        var kanaSum: Float = 0.0
+        let prefetch = SpeechFeatures(count: 0)
+        prefetch.items = speechFeatures(samples, batches[0], augmenter: augmenter)
         var bi = 0
         while bi < batches.count {
             let currentFeatures = prefetch.items
@@ -259,12 +360,27 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
                 let upcoming = batches[bi + 1]
                 group.enter()
                 DispatchQueue.global().async {
-                    prefetch.items = listenFeatures(samples, upcoming, augmenter: augmenter)
+                    prefetch.items = speechFeatures(samples, upcoming, augmenter: augmenter)
                     group.leave()
                 }
             }
-            let (features, counts) = listenPadded(currentFeatures)
-            let (frames, mask) = inputs(features, counts)
+            let (features, counts) = speechPadded(currentFeatures)
+            var frames: MLXArray
+            var tunedInputs: [MLXArray] = []
+            let countArray = MLXArray(counts.map { Int32($0) })
+            if 0 < tuneLayers {
+                let lower = acoustic.listenLower(features, frameCounts: countArray, first: acoustic.numLayers - tuneLayers)
+                let frameMask = lower.frameMask ?? MLXArray.ones([features.dim(0), features.dim(1), 1])
+                eval(lower.x, lower.middle, frameMask)
+                frames = lower.x
+                let kanaExt = MLXCTCLoss.ExtendedTargets(targetsBatch: batches[bi].map { kanaTargets[$0] }, frameCounts: counts,
+                                                         blankId: TextVocabulary.padId)
+                tunedInputs = [lower.x, lower.middle, frameMask] + kanaExt.toArrays()
+            } else {
+                frames = acoustic.listenFrames(features, frameCounts: countArray).frames
+                eval(frames)
+            }
+            let mask = MLXCharAdapter.windowMask(frames: frames.dim(1), counts: counts, past: adapterShape.pastFrames, future: adapterShape.futureFrames)
             let targets = batches[bi].map { vocabulary.encodeOutput(samples[$0].text) }
             let ext = MLXCTCLoss.ExtendedTargets(targetsBatch: targets, frameCounts: counts, blankId: KanaTextVocabulary.pad)
             let width = roundUp((targets.map { $0.count }.max() ?? 0) + 1)
@@ -276,22 +392,37 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
             step += 1
             let t = Float(step)
             let correction = (1.0 - pow(Float(0.98), t)).squareRoot() / (1.0 - pow(Float(0.9), t))
-            optimizer.learningRate = MLXArray(correction * scheduler.learningRate(step: step, totalSteps: totalSteps, warmupSteps: warmupSteps))
-            let (losses, grads) = lossAndGrad(model, [frames, mask, previous, next, audioMask] + ext.toArrays())
+            let schedule = correction * scheduler.learningRate(step: step, totalSteps: totalSteps, warmupSteps: warmupSteps)
+            optimizer.learningRate = MLXArray(schedule)
+            acousticOptimizer.learningRate = MLXArray(schedule * CharJointDefaults.acousticRate(width: acoustic.modelDim) / CharJointDefaults.lrMax)
+            let (losses, grads) = lossAndGrad(model, [frames, mask, previous, next, audioMask] + ext.toArrays() + tunedInputs)
             let (clipped, _) = clipGradNorm(gradients: grads, maxNorm: CharCTCDefaults.clipNorm)
-            optimizer.update(model: model, gradients: clipped)
-            eval(model, optimizer, losses[0])
+            var headGrads: [(String, MLXArray)] = []
+            var topGrads: [(String, MLXArray)] = []
+            for (key, value) in clipped.flattened() {
+                if key.hasPrefix("top.") {
+                    topGrads.append((key, value))
+                } else {
+                    headGrads.append((key, value))
+                }
+            }
+            optimizer.update(model: model, gradients: ModuleParameters.unflattened(headGrads))
+            if topGrads.isEmpty != true {
+                acousticOptimizer.update(model: model, gradients: ModuleParameters.unflattened(topGrads))
+            }
+            eval(model, optimizer, acousticOptimizer, losses[0])
             ctcSum += losses[1].item(Float.self)
             attentionSum += losses[2].item(Float.self)
-            if step % ListenDefaults.logEvery == 0 {
-                print(String(format: "  step %d: CTC %.4f, decoder %.4f (%.0f s into the epoch, peak %d MB)", step, ctcSum / Float(bi + 1),
-                             attentionSum / Float(bi + 1), CFAbsoluteTimeGetCurrent() - start, MLX.GPU.peakMemory >> 20))
+            kanaSum += losses[3].item(Float.self)
+            if step % SpeechDefaults.logEvery == 0 {
+                print(String(format: "  step %d: CTC %.4f, decoder %.4f, kana %.4f (%.0f s into the epoch, peak %d MB)", step, ctcSum / Float(bi + 1),
+                             attentionSum / Float(bi + 1), kanaSum / Float(bi + 1), CFAbsoluteTimeGetCurrent() - start, MLX.GPU.peakMemory >> 20))
             }
             group.wait()
             bi += 1
         }
-        print(String(format: "epoch %d/%d CTC %.4f, decoder %.4f (%.0f s, peak %d MB)", ep, epochs, ctcSum / Float(batches.count),
-                     attentionSum / Float(batches.count), CFAbsoluteTimeGetCurrent() - start, MLX.GPU.peakMemory >> 20))
+        print(String(format: "epoch %d/%d CTC %.4f, decoder %.4f, kana %.4f (%.0f s, peak %d MB)", ep, epochs, ctcSum / Float(batches.count),
+                     attentionSum / Float(batches.count), kanaSum / Float(batches.count), CFAbsoluteTimeGetCurrent() - start, MLX.GPU.peakMemory >> 20))
         let selection = try evaluateAll(outDir + "/ep\(ep)", beam: true)
         try save(outDir + "/ep\(ep)")
         if 0.0 < selection && selection < best {
@@ -509,7 +640,7 @@ func runCharJointCPU(options: [String: [String]]) throws {
     try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
     for path in options["--eval"] ?? [] {
         let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
-        let samples = Array(readListenSamples(path).prefix(limit))
+        let samples = Array(readSpeechSamples(path).prefix(limit))
         final class Results: @unchecked Sendable {
             var texts: [String]
             var frames: [Int]
@@ -534,7 +665,7 @@ func runCharJointCPU(options: [String: [String]]) throws {
                     break
                 }
                 let i = order[k]
-                let features = listenFeatures(samples, [i], augmenter: nil)[0]
+                let features = speechFeatures(samples, [i], augmenter: nil)[0]
                 let listened = network.listen(features: features)
                 let text = joint.transcribe(frames: listened.frames, count: listened.count, lm: lm)
                 lock.lock()
