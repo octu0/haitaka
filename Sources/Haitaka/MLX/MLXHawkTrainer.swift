@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import MLX
 import MLXNN
@@ -16,13 +17,16 @@ public final class MLXHawkTrainer: @unchecked Sendable {
     /// With an RNN-T head, the CTC and RNN-T parts of the most recent loss (each at the loss scale, before weighting).
     public private(set) var lastLossParts: [Float] = []
 
-    /// Compiled training steps keyed by the shapes of their inputs, so each holds one traced graph; the least recently
-    /// used are dropped beyond `compiledStepLimit` (dropping one frees its graph in MLX).
+    /// Compiled training steps keyed by the shapes of their inputs, so each holds one traced graph. The least recently
+    /// used are dropped (which frees the graph in MLX) once the process's footprint apart from MLX's arrays and buffer
+    /// cache has grown `compiledStepBudget` beyond what it was at the first compiled step, or beyond `compiledStepLimit`
+    /// entries.
     private var compiledSteps = CompiledStepCache(limit: MLXHawkTrainer.compiledStepLimit)
     private var compiledClusterSteps: [Int: ([MLXArray]) -> [MLXArray]] = [:]
     private var compiledGradSteps = CompiledStepCache(limit: MLXHawkTrainer.compiledStepLimit)
     private var compiledApply: (([MLXArray]) -> [MLXArray])? = nil
-    public static let compiledStepLimit = 128
+    public static let compiledStepLimit = 4096
+    public static let compiledStepBudget = 8 << 30
     /// Steps compiled so far (each new input shape traces a graph).
     public var compileCount: Int {
         return compiledSteps.misses + compiledGradSteps.misses
@@ -541,6 +545,8 @@ public final class MLXHawkTrainer: @unchecked Sendable {
 /// Compiled steps keyed by input shapes, keeping the `limit` most recently used.
 struct CompiledStepCache {
     let limit: Int
+    /// Footprint apart from MLX's arrays and cache at the first entry, plus `MLXHawkTrainer.compiledStepBudget`.
+    private var footprintCeiling = 0
     private var entries: [[Int]: ([MLXArray]) -> [MLXArray]] = [:]
     private var lastUse: [[Int]: Int] = [:]
     private var clock = 0
@@ -564,7 +570,11 @@ struct CompiledStepCache {
         clock += 1
         entries[key] = fn
         lastUse[key] = clock
-        if limit < entries.count, let oldest = lastUse.min(by: { $0.value < $1.value })?.key {
+        let footprint = processFootprint() - Memory.activeMemory - Memory.cacheMemory
+        if footprintCeiling == 0 {
+            footprintCeiling = footprint + MLXHawkTrainer.compiledStepBudget
+        }
+        if limit < entries.count || footprintCeiling < footprint, let oldest = lastUse.min(by: { $0.value < $1.value })?.key {
             entries[oldest] = nil
             lastUse[oldest] = nil
         }
@@ -574,4 +584,17 @@ struct CompiledStepCache {
         entries.removeAll()
         lastUse.removeAll()
     }
+}
+
+/// This process's physical footprint in bytes, MLX's GPU buffers included (unlike the resident size).
+public func processFootprint() -> Int {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+    let result = withUnsafeMutablePointer(to: &info) { ptr in
+        ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+    }
+    if result != KERN_SUCCESS {
+        return 0
+    }
+    return Int(info.phys_footprint)
 }
