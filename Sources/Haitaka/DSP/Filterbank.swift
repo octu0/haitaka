@@ -1,6 +1,11 @@
 import Foundation
 
 public struct Filterbank: Sendable {
+    /// `HAITAKA_FRONTEND=wide`: no voice-band equalizer (no VAD, LPC or formant boost) and log mel energies over
+    /// 80 dB (8 decades, scaled to about -1 ... 1 with no upper clip) instead of [0, 1] over 43 dB.
+    public static let wideRange = ProcessInfo.processInfo.environment["HAITAKA_FRONTEND"] == "wide"
+    /// Wide range: natural-log floor (80 dB below 1) and scale.
+    static let wideFloor: Float = -18.42
     public let config: DSPConfig
     private let fft: FFT
     private let vad: VAD
@@ -151,8 +156,11 @@ public struct Filterbank: Sendable {
         fft.computePowerSpectrum(real: fftReal, imag: fftImag, powerSpectrum: powerSpec, halfSize: 256)
         
         // Formant-adaptive spectral equalizer (VAD + LPC + Durand-Kerner)
-        let vadRes = vad.processFrame(ptr: pcmPtr, count: winCount, workspace: workspace)
-        if vadRes.isSpeech {
+        var speech = false
+        if Self.wideRange != true {
+            speech = vad.processFrame(ptr: pcmPtr, count: winCount, workspace: workspace).isSpeech
+        }
+        if speech {
             let lpcSuccess = lpc.computeCoefficients(ptr: pcmPtr, count: winCount, workspace: workspace)
             var formantRes = FormantResult(f1: 0.0, f2: 0.0, f3: 0.0, b1: 0.0, b2: 0.0, b3: 0.0, count: 0)
             if lpcSuccess {
@@ -221,6 +229,9 @@ public struct Filterbank: Sendable {
                 let wBase = melWeightOffset[ch]
                 let n = melBinCount[ch]
                 var sumEnergy: Float = 1e-6
+                if Self.wideRange {
+                    sumEnergy = 1e-9
+                }
                 var idx = 0
                 while idx < n {
                     sumEnergy += powerSpec[binBase + idx] * flatW[wBase + idx]
@@ -231,6 +242,14 @@ public struct Filterbank: Sendable {
             }
         }
         
+        if Self.wideRange {
+            var ch = 0
+            while ch < config.melChannels {
+                featureBuf[ch] = (max(melEnergies[ch], Self.wideFloor) - Self.wideFloor * 0.5) / (-Self.wideFloor * 0.5)
+                ch += 1
+            }
+            return Array(workspace.featureBuffer)
+        }
         // Clip mel energies to [0, 1]
         var ch = 0
         while ch < config.melChannels {

@@ -12,7 +12,58 @@ print("=== haitaka train / eval ===")
 print("==================================================")
 
 /// Training and evaluation defaults. Edit these values directly instead of adding command-line options.
+/// System memory pressure seen from the training loop: swap traffic since the last reading and this process's physical
+/// footprint (which includes the MLX buffers on the GPU, unlike the resident size).
+struct MemoryWatch {
+    var swapIns: UInt64 = 0
+    var swapOuts: UInt64 = 0
+
+    static func counters() -> (ins: UInt64, outs: UInt64) {
+        var info = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count) }
+        }
+        if result != KERN_SUCCESS {
+            return (0, 0)
+        }
+        return (UInt64(info.swapins), UInt64(info.swapouts))
+    }
+
+    static func footprintMB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+        }
+        if result != KERN_SUCCESS {
+            return 0
+        }
+        return Int(info.phys_footprint >> 20)
+    }
+
+    init() {
+        let c = Self.counters()
+        swapIns = c.ins
+        swapOuts = c.outs
+    }
+
+    /// Pages swapped in and out since the last call.
+    mutating func delta() -> (ins: UInt64, outs: UInt64) {
+        let c = Self.counters()
+        let d = (ins: c.ins &- swapIns, outs: c.outs &- swapOuts)
+        swapIns = c.ins
+        swapOuts = c.outs
+        return d
+    }
+}
+
 enum Defaults {
+    /// Steps between memory reports in the log (swap traffic, footprint, MLX peak).
+    static let memoryReportEvery = 500
+    /// Limit on MLX's total memory (active plus cache); allocations wait or reuse buffers beyond it instead of
+    /// pushing the system into swap.
+    static let mlxMemoryLimit = 40 << 30
     /// Longest utterance used for training (40 ms frames, 60 s).
     static let maxTrainFrames = 1500
 
@@ -20,8 +71,9 @@ enum Defaults {
     /// spend more steps at every rate instead of idling at a floor. Scaled inversely with the width
     /// (0.003 at 288, 0.0015 at 576, 0.00075 at 1152).
     static let lrMax: Float = 0.00075
-    /// Starting rate when continuing from trained weights (annealing to zero).
-    static let lrMin: Float = 0.0005
+    /// Peak rate when continuing from trained weights (after the same warmup, then annealing to zero): starting at a
+    /// high rate without warmup undoes the trained weights while Adam's moments are still empty.
+    static let lrMin: Float = 0.0003
     static let warmupStepDivisor = 50
     static let minWarmupSteps = 100
     /// Roll back to the best weights and scale the learning rate when the epoch loss rises this many times in a row.
@@ -42,7 +94,7 @@ enum Defaults {
     static let crCTCWeight: Float = 0.2
     /// Models wider than this split each batch into two parts whose gradients are summed before the update: with
     /// CR-CTC's doubled rows a whole batch does not fit in memory (88M peaks at 45 GB, 173M at 65 GB).
-    static let accumulationAboveWidth = 576
+    static let accumulationAboveWidth = 288
     /// Frame counts of the training audio, reused while a file keeps its size and modification time (computing one
     /// runs the whole feature front end).
     static let frameCountCache = ".tmp/frame_counts.tsv"
@@ -74,7 +126,8 @@ var datasetPath = ""
 var englishDictPath = ""
 var noiseBankPath = ""
 var interCTCAfter: [Int] = []
-var dictTextPaths: [String] = []
+/// With --char-ctc <kanatext vocabulary.json>: an auxiliary character CTC readout on the last layer (training only).
+var characterVocabularyPath = ""
 var kanaLMPath = ""
 var evalDumpPath = ""
 var exportWeightsPath: String? = nil
@@ -98,7 +151,6 @@ while argIdx < args.count {
         print("  --english-dict <path>              English pronunciation dictionary (CMU format) [required]")
         print("  --noise-bank <jsonl>               Manifest of noise clips mixed in during training")
         print("  --inter-ctc <layer,...>            Also train CTC on the readout after these layers (0-based, shared readout)")
-        print("  --dict-text <path>                 Text added only to the kana-kanji dictionary (.txt/.srt or a directory; repeatable)")
         print("  --kana-lm <path>                   Kana text, one sentence per line (kanalm output). Fused into the eval CTC beam search as an n-gram LM")
         print("  --eval-dump <jsonl>                Write per-utterance eval results")
         exit(0)
@@ -145,14 +197,14 @@ while argIdx < args.count {
             noiseBankPath = args[argIdx + 1]
             argIdx += 1
         }
+    case "--char-ctc":
+        if (argIdx + 1) < args.count {
+            characterVocabularyPath = args[argIdx + 1]
+            argIdx += 1
+        }
     case "--inter-ctc":
         if (argIdx + 1) < args.count {
             interCTCAfter = args[argIdx + 1].split(separator: ",").compactMap { Int($0) }
-            argIdx += 1
-        }
-    case "--dict-text":
-        if (argIdx + 1) < args.count {
-            dictTextPaths.append(args[argIdx + 1])
             argIdx += 1
         }
     case "--kana-lm":
@@ -294,16 +346,6 @@ case .none:
     kanaVocabulary = TextVocabulary(corpus: trainKanaLines)
 }
 
-var dictTextLines: [String] = []
-for path in dictTextPaths {
-    let lines = DictionaryTextCorpus.load(path: path)
-    if lines.isEmpty {
-        print("error: cannot read dictionary text from \(path)")
-        exit(1)
-    }
-    dictTextLines.append(contentsOf: lines)
-}
-
 @MainActor func loadKanaLanguageModel() -> KanaNgramLM? {
     if kanaLMPath.isEmpty {
         return nil
@@ -318,15 +360,8 @@ for path in dictTextPaths {
 }
 let kanaLanguageModel = loadKanaLanguageModel()
 
-let kanaKanjiDict = KanaKanjiDictionary()
-kanaKanjiDict.buildFromCorpus(rawTexts: trainTextLines, converter: kanjiConverter)
-let dictEntriesFromSpeech = kanaKanjiDict.count
-if dictTextLines.isEmpty != true {
-    kanaKanjiDict.buildFromCorpus(rawTexts: dictTextLines, converter: kanjiConverter)
-    print("dictionary text: \(dictTextLines.count) lines (\(dictTextPaths.count) paths) -> dictionary entries \(dictEntriesFromSpeech) -> \(kanaKanjiDict.count)")
-}
 print("manifest: \(rawPairs.count) entries (training set: \(sampleLimit))")
-print("kana vocabulary: \(kanaVocabulary.size) symbols / kana-kanji dictionary: \(kanaKanjiDict.count) entries")
+print("kana vocabulary: \(kanaVocabulary.size) symbols")
 
 print("\n--- 1. Building dataset (\(sampleLimit) samples) ---")
 let startTime = CFAbsoluteTimeGetCurrent()
@@ -394,7 +429,29 @@ if 0 < epochs {
     }
     let meanLabelCount = Float(labelSum) / Float(max(1, labelRows))
     print("  mean label count: \(String(format: "%.1f", meanLabelCount)) (CTC loss per label times this)")
+    var allCharacters: [[Int]]? = nil
+    if characterVocabularyPath.isEmpty != true {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: characterVocabularyPath)),
+              let characters = try? JSONDecoder().decode(KanaTextVocabulary.self, from: data) else {
+            print("Error: cannot read the character vocabulary: \(characterVocabularyPath)")
+            exit(1)
+        }
+        // The text as the character models read it: laugh annotations and ♪ dropped, spaces collapsed.
+        let laugh = try! NSRegularExpression(pattern: "[(（][^()（）]{0,6}?笑[^()（）]{0,6}?[)）]")
+        allCharacters = (0..<dataset.count).map { i in
+            let raw = dataset.metaSamples[i].rawText
+            let dropped = laugh.stringByReplacingMatches(in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: "")
+                .replacingOccurrences(of: "♪", with: "")
+            return characters.encodeOutput(dropped.split(whereSeparator: { $0.isWhitespace }).joined(separator: " "))
+        }
+        mlxNetwork.characterHead = [MLXCharacterReadout(modelDim: mlxNetwork.modelDim, characters: characters.output.count)]
+        eval(mlxNetwork)
+        print("  character CTC auxiliary loss: \(characters.output.count) characters, weight \(MLXHawkTrainer.characterWeight)")
+    }
     let trainer = MLXHawkTrainer(network: mlxNetwork, learningRate: Defaults.lrMax, meanLabelCount: meanLabelCount)
+    MLX.Memory.memoryLimit = Defaults.mlxMemoryLimit
+    var memoryWatch = MemoryWatch()
+    print("  MLX memory limit \(Defaults.mlxMemoryLimit >> 30) GB, cache limit \(MLX.Memory.cacheLimit >> 30) GB")
     trainer.interCTCAfter = interCTCAfter
     if interCTCAfter.isEmpty != true {
         print("  intermediate CTC after layers \(interCTCAfter) (weight \(MLXHawkTrainer.interCTCWeight))")
@@ -410,7 +467,7 @@ if 0 < epochs {
         print("  gradient accumulation: 2 parts per batch")
     }
     var scheduler = CosineLRScheduler(lrMax: Defaults.lrMax, lrMin: 0.0)
-    // Fine-tuning from trained weights anneals from lrMin to zero over the whole run, without warmup.
+    // Continuing from trained weights peaks at lrMin after the warmup.
     if importedWeights != nil {
         scheduler = CosineLRScheduler(lrMax: Defaults.lrMin, lrMin: 0.0)
     }
@@ -542,10 +599,7 @@ if 0 < epochs {
     }
 
     let totalSteps = max(1, epochs * batchGroups.count)
-    var warmupSteps = min(max(Defaults.minWarmupSteps, totalSteps / Defaults.warmupStepDivisor), max(1, totalSteps / 2))
-    if importedWeights != nil {
-        warmupSteps = 0
-    }
+    let warmupSteps = min(max(Defaults.minWarmupSteps, totalSteps / Defaults.warmupStepDivisor), max(1, totalSteps / 2))
     let scheduleSteps = totalSteps
     print("  training steps: \(totalSteps) (warmup \(warmupSteps), then cosine decay to zero)")
 
@@ -613,7 +667,8 @@ if 0 < epochs {
             }
             let paddedFrames = ((maxFrames + 31) / 32) * 32
             let gpuStart = CFAbsoluteTimeGetCurrent()
-            let loss = trainer.trainBatchCTC(featuresBatch: currentBatch, targetsBatch: targets, blankId: TextVocabulary.padId)
+            let loss = trainer.trainBatchCTC(featuresBatch: currentBatch, targetsBatch: targets, blankId: TextVocabulary.padId,
+                                             characterTargets: allCharacters.map { all in batchGroups[bIdx].map { all[$0] } })
             if trainer.lastGradientNorm.isFinite != true || loss.isFinite != true {
                 print("    ⚠ loss \(loss) / grad norm \(trainer.lastGradientNorm) (step \(globalStep), \(paddedFrames) frames)")
             }
@@ -625,8 +680,17 @@ if 0 < epochs {
                 bucketSwitches += 1
                 previousPaddedFrames = paddedFrames
             }
+            if globalStep % Defaults.memoryReportEvery == 0 {
+                let swapped = memoryWatch.delta()
+                var warning = ""
+                if 0 < swapped.outs {
+                    warning = " ⚠ swapping"
+                }
+                print("    [memory] step \(globalStep): swap in \(swapped.ins) / out \(swapped.outs) pages, footprint \(MemoryWatch.footprintMB()) MB, " +
+                      "MLX peak \(MLX.Memory.peakMemory >> 20) MB, compiled steps \(trainer.compileCount)" + warning)
+            }
             epLossSum += loss
-            if trainer.lastLossParts.count == 2 {
+            if trainer.lastLossParts.count >= 2 {
                 epCTCSum += trainer.lastLossParts[0]
                 epTransducerSum += trainer.lastLossParts[1]
             }
@@ -767,70 +831,25 @@ struct EvalResult {
     /// Parent directory of the WAV file, used for per-corpus breakdowns.
     let corpus: String
     let targetText: String
-    let predText: String
-    let cer: Float
     let isTrain: Bool
     let targetKana: String
     let predKana: String
     let kanaCer: Float
-    /// Kana-kanji conversion alone: kanji CER when the reference kana is fed to the kana-kanji decoder.
-    let goldKanji: String
-    let goldKanjiCer: Float
-    let goldKanjiCerNoPunct: Float
-    let goldExactNoPunct: Bool
 }
 
 struct GroupSummary {
     let count: Int
-    let exactRate: Float
-    let meanCer: Float
-    let medianCer: Float
     let meanKanaCer: Float
     let medianKanaCer: Float
-    let meanGoldKanjiCer: Float
-    let goldExactRate: Float
-    let meanGoldKanjiCerNoPunct: Float
-    let goldExactRateNoPunct: Float
 }
 
 func computeSummary(_ results: [EvalResult]) -> GroupSummary {
     let n = results.count
     if n == 0 {
-        return GroupSummary(count: 0, exactRate: 0, meanCer: 0, medianCer: 0, meanKanaCer: 0, medianKanaCer: 0,
-                            meanGoldKanjiCer: 0, goldExactRate: 0, meanGoldKanjiCerNoPunct: 0, goldExactRateNoPunct: 0)
+        return GroupSummary(count: 0, meanKanaCer: 0, medianKanaCer: 0)
     }
-    var exact = 0
-    var goldExact = 0
-    var goldExactNoPunct = 0
-    var sumGoldCer: Float = 0.0
-    var sumGoldCerNoPunct: Float = 0.0
-    for r in results {
-        if r.targetText == r.predText {
-            exact += 1
-        }
-        if r.goldKanji == r.targetText {
-            goldExact += 1
-        }
-        if r.goldExactNoPunct {
-            goldExactNoPunct += 1
-        }
-        sumGoldCer += r.goldKanjiCer
-        sumGoldCerNoPunct += r.goldKanjiCerNoPunct
-    }
-    let cers = results.map { $0.cer }.sorted()
     let kanaCers = results.map { $0.kanaCer }.sorted()
-    return GroupSummary(
-        count: n,
-        exactRate: Float(exact) * 100.0 / Float(n),
-        meanCer: cers.reduce(0, +) / Float(n) * 100.0,
-        medianCer: cers[n / 2] * 100.0,
-        meanKanaCer: kanaCers.reduce(0, +) / Float(n) * 100.0,
-        medianKanaCer: kanaCers[n / 2] * 100.0,
-        meanGoldKanjiCer: sumGoldCer / Float(n) * 100.0,
-        goldExactRate: Float(goldExact) * 100.0 / Float(n),
-        meanGoldKanjiCerNoPunct: sumGoldCerNoPunct / Float(n) * 100.0,
-        goldExactRateNoPunct: Float(goldExactNoPunct) * 100.0 / Float(n)
-    )
+    return GroupSummary(count: n, meanKanaCer: kanaCers.reduce(0, +) / Float(n) * 100.0, medianKanaCer: kanaCers[n / 2] * 100.0)
 }
 
 final class EvalBuffer: @unchecked Sendable {
@@ -864,7 +883,6 @@ let evalStartTime = Date()
 DispatchQueue.concurrentPerform(iterations: evalWorkers) { worker in
     let converter = KanjiConverter(english: englishDict)
     let ctcDecoder = CTCDecoder(vocabulary: kanaVocabulary, languageModel: kanaLanguageModel)
-    let kanjiDecoder = KanaKanjiDecoder(dictionary: kanaKanjiDict)
     var idx = worker
     while idx < evalPairs.count {
         let pair = evalPairs[idx]
@@ -878,11 +896,7 @@ DispatchQueue.concurrentPerform(iterations: evalWorkers) { worker in
         let features = SpeechDataset.extractFeaturesFromPCM(pcmData: pcm16k + [Float](repeating: 0.0, count: Defaults.evalTailSamples),
                                                             rmsSampleCount: pcm16k.count)
         let kana = ctcDecoder.decode(logProbs: model.logProbs(features: features)).text
-        let kanji = kanjiDecoder.decode(kanaText: kana)
         let targetKana = converter.convertToHiragana(pair.text)
-        let goldKanji = kanjiDecoder.decode(kanaText: targetKana)
-        let targetNoPunct = stripPunctuation(pair.text)
-        let goldNoPunct = stripPunctuation(goldKanji)
         // Kana CER is scored without punctuation so it stays comparable with models that never emit it.
         let targetKanaScored = stripPunctuation(targetKana)
         let kanaScored = stripPunctuation(kana)
@@ -892,21 +906,14 @@ DispatchQueue.concurrentPerform(iterations: evalWorkers) { worker in
             let parent = ((pair.path as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
             corpusDir = (parent as NSString).lastPathComponent
         }
-        let textLength = Float(max(1, pair.text.count))
         evalBuffer.results[idx] = EvalResult(
             fileId: pair.fileId,
             corpus: corpusDir,
             targetText: pair.text,
-            predText: kanji,
-            cer: Float(levenshteinDistance(pair.text, kanji)) / textLength,
             isTrain: evalIsTrain[idx],
             targetKana: targetKana,
             predKana: kana,
-            kanaCer: Float(levenshteinDistance(targetKanaScored, kanaScored)) / Float(max(1, targetKanaScored.count)),
-            goldKanji: goldKanji,
-            goldKanjiCer: Float(levenshteinDistance(pair.text, goldKanji)) / textLength,
-            goldKanjiCerNoPunct: Float(levenshteinDistance(targetNoPunct, goldNoPunct)) / Float(max(1, targetNoPunct.count)),
-            goldExactNoPunct: targetNoPunct == goldNoPunct
+            kanaCer: Float(levenshteinDistance(targetKanaScored, kanaScored)) / Float(max(1, targetKanaScored.count))
         )
     }
 }
@@ -1091,16 +1098,13 @@ printKanaErrorAnalysis("unseen set", unseenResults)
 
 print("\n==================================================")
 print("=== [Summary] seen set (\(trainSummary.count)) vs unseen set (\(unseenSummary.count)) ===")
-print("=== kana CER = acoustic model / kanji CER = after kana-kanji conversion ===")
+print("=== kana CER of the acoustic model (punctuation removed) ===")
 print("==================================================")
 func summaryLine(_ name: String, _ s: GroupSummary) -> String {
-    return "  • \(name) (\(s.count)): Exact: \(String(format: "%.1f", s.exactRate))%, kanji CER: \(String(format: "%.2f", s.meanCer))% (median \(String(format: "%.2f", s.medianCer))%), kana CER: \(String(format: "%.2f", s.meanKanaCer))% (median \(String(format: "%.2f", s.medianKanaCer))%)"
+    return "  • \(name) (\(s.count)): kana CER: \(String(format: "%.2f", s.meanKanaCer))% (median \(String(format: "%.2f", s.medianKanaCer))%)"
 }
 print(summaryLine("seen set", trainSummary))
 print(summaryLine("unseen set", unseenSummary))
-print("  ── kana-kanji conversion alone (kanji CER from reference kana) ──")
-print("     with punctuation     seen: \(String(format: "%.2f", trainSummary.meanGoldKanjiCer))% (exact \(String(format: "%.1f", trainSummary.goldExactRate))%) / unseen: \(String(format: "%.2f", unseenSummary.meanGoldKanjiCer))% (exact \(String(format: "%.1f", unseenSummary.goldExactRate))%)")
-print("     without punctuation  seen: \(String(format: "%.2f", trainSummary.meanGoldKanjiCerNoPunct))% (exact \(String(format: "%.1f", trainSummary.goldExactRateNoPunct))%) / unseen: \(String(format: "%.2f", unseenSummary.meanGoldKanjiCerNoPunct))% (exact \(String(format: "%.1f", unseenSummary.goldExactRateNoPunct))%)")
 
 let corpusGroups = Dictionary(grouping: allEval, by: { $0.corpus })
 if 1 < corpusGroups.count {
@@ -1113,14 +1117,13 @@ if 1 < corpusGroups.count {
 func printExamples(_ title: String, _ list: [EvalResult]) {
     print("\n--- [\(title)] ---")
     for (i, r) in list.enumerated() {
-        print("  [\(i + 1)] \(r.fileId) (kanji CER: \(String(format: "%.1f", r.cer * 100.0))%, kana CER: \(String(format: "%.1f", r.kanaCer * 100.0))%)")
+        print("  [\(i + 1)] \(r.fileId) (kana CER: \(String(format: "%.1f", r.kanaCer * 100.0))%)")
         print("      ref kana:  \"\(r.targetKana)\"")
         print("      hyp kana:  \"\(r.predKana)\"")
-        print("      ref kanji: \"\(r.targetText)\"")
-        print("      hyp kanji: \"\(r.predText)\"")
+        print("      text:      \"\(r.targetText)\"")
     }
 }
-let sortedUnseen = unseenResults.sorted { $0.cer < $1.cer }
+let sortedUnseen = unseenResults.sorted { $0.kanaCer < $1.kanaCer }
 printExamples("unseen set: best 5", Array(sortedUnseen.prefix(5)))
 printExamples("unseen set: worst 5", Array(sortedUnseen.suffix(5).reversed()))
 
@@ -1131,14 +1134,12 @@ if evalDumpPath.isEmpty != true {
             "fileId": r.fileId,
             "corpus": r.corpus,
             "isTrain": r.isTrain,
-            "cer": r.cer,
             "kanaCer": r.kanaCer,
             "targetKana": r.targetKana,
             "predKana": r.predKana,
             "targetKanaLength": r.targetKana.count,
             "predKanaLength": r.predKana.count,
             "targetText": r.targetText,
-            "predText": r.predText,
         ]
         if let data = try? JSONSerialization.data(withJSONObject: row, options: [.withoutEscapingSlashes]),
            let line = String(data: data, encoding: .utf8) {
@@ -1154,9 +1155,9 @@ if evalDumpPath.isEmpty != true {
 }
 
 if unseenResults.count <= 200 {
-    print("\n--- [unseen set, all] fileId kanaCER kanjiCER ---")
+    print("\n--- [unseen set, all] fileId kanaCER ---")
     for r in unseenResults {
-        print("  \(r.fileId)\t\(String(format: "%.1f", r.kanaCer * 100.0))\t\(String(format: "%.1f", r.cer * 100.0))")
+        print("  \(r.fileId)\t\(String(format: "%.1f", r.kanaCer * 100.0))")
     }
 }
 

@@ -2,10 +2,9 @@ import Foundation
 import MLX
 import MLXNN
 
-/// CTC loss built from MLX operations.
-///
-/// Only the log-space forward recursion (alpha) is implemented; automatic differentiation
-/// supplies the backward pass, so logits never leave the GPU.
+/// CTC loss with the forward variables (alpha) and the analytic gradient (from the backward variables, beta) computed
+/// by Metal kernels, one threadgroup per utterance walking the frames. Autodiff through the frames would unroll T steps
+/// and, for each one, materialize a gradient the size of the whole [B, T, V] log-probabilities.
 public enum MLXCTCLoss {
     /// Finite stand-in for -inf, so logAddExp never evaluates inf - inf.
     static let negativeInfinity: Float = -1e30
@@ -128,15 +127,164 @@ public enum MLXCTCLoss {
         }
     }
 
-    /// Shifts alpha right by k along s, filling the head with `negativeInfinity`.
-    static func shiftedRight(_ alpha: MLXArray, by k: Int) -> MLXArray {
-        let batchSize = alpha.shape[0]
-        let length = alpha.shape[1]
-        if length <= k {
-            return full([batchSize, length], values: MLXArray(negativeInfinity), type: Float.self)
+    static let threadsPerUtterance = 256
+
+    static let header = """
+        inline float lae(float a, float b) {
+            if (a == -INFINITY) { return b; }
+            if (b == -INFINITY) { return a; }
+            float m = max(a, b);
+            return m + log(exp(a - m) + exp(b - m));
         }
-        let head = full([batchSize, k], values: MLXArray(negativeInfinity), type: Float.self)
-        return concatenated([head, alpha[0..., 0..<(length - k)]], axis: 1)
+        """
+
+    /// alpha[t, s] = emit[t, s] + logaddexp(alpha[t - 1, s], alpha[t - 1, s - 1], alpha[t - 1, s - 2] where skip[s]);
+    /// ll = logaddexp(alpha[T_b - 1, L_b - 1], alpha[T_b - 1, L_b - 2]) (-inf when the labels need more frames).
+    static let forwardKernel = MLXFast.metalKernel(
+        name: "haitaka_ctc_forward",
+        inputNames: ["emit", "skip", "tlen", "slen"],
+        outputNames: ["alpha", "ll"],
+        source: """
+            uint b = threadgroup_position_in_grid.x;
+            uint tid = thread_position_in_threadgroup.x;
+            uint nth = threads_per_threadgroup.x;
+            int Tb = tlen[b];
+            int Lb = slen[b];
+            size_t base = size_t(b) * T * L;
+            for (int i = int(tid); i < T * L; i += int(nth)) {
+                alpha[base + i] = -INFINITY;
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            for (int s = int(tid); s < Lb && s < 2; s += int(nth)) {
+                alpha[base + s] = emit[base + s];
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            for (int t = 1; t < Tb; ++t) {
+                size_t row = base + size_t(t) * L;
+                size_t prev = row - L;
+                for (int s = int(tid); s < Lb; s += int(nth)) {
+                    float a = alpha[prev + s];
+                    if (0 < s) {
+                        a = lae(a, alpha[prev + s - 1]);
+                    }
+                    if (1 < s && 0.0f < skip[size_t(b) * L + s]) {
+                        a = lae(a, alpha[prev + s - 2]);
+                    }
+                    alpha[row + s] = a + emit[row + s];
+                }
+                threadgroup_barrier(mem_flags::mem_device);
+            }
+            if (tid == 0) {
+                size_t last = base + size_t(Tb - 1) * L;
+                float v = alpha[last + Lb - 1];
+                if (2 <= Lb) {
+                    v = lae(v, alpha[last + Lb - 2]);
+                }
+                ll[b] = v;
+            }
+            """,
+        header: header
+    )
+
+    /// beta[t, s] = emit[t, s] + logaddexp(beta[t + 1, s], beta[t + 1, s + 1], beta[t + 1, s + 2] where skip[s + 2]);
+    /// d ll / d emit[t, s] = exp(alpha[t, s] + beta[t, s] - emit[t, s] - ll), times the cotangent of ll.
+    static let backwardKernel = MLXFast.metalKernel(
+        name: "haitaka_ctc_backward",
+        inputNames: ["emit", "skip", "tlen", "slen", "alpha", "ll", "cot"],
+        outputNames: ["gemit", "beta"],
+        source: """
+            uint b = threadgroup_position_in_grid.x;
+            uint tid = thread_position_in_threadgroup.x;
+            uint nth = threads_per_threadgroup.x;
+            int Tb = tlen[b];
+            int Lb = slen[b];
+            size_t base = size_t(b) * T * L;
+            for (int i = int(tid); i < T * L; i += int(nth)) {
+                beta[base + i] = -INFINITY;
+                gemit[base + i] = 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            float total = ll[b];
+            if (total == -INFINITY) {
+                return;
+            }
+            size_t lastRow = base + size_t(Tb - 1) * L;
+            for (int s = int(tid); s < Lb; s += int(nth)) {
+                if (Lb - 2 <= s) {
+                    beta[lastRow + s] = emit[lastRow + s];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            for (int t = Tb - 2; 0 <= t; --t) {
+                size_t row = base + size_t(t) * L;
+                size_t next = row + L;
+                for (int s = int(tid); s < Lb; s += int(nth)) {
+                    float v = beta[next + s];
+                    if (s + 1 < Lb) {
+                        v = lae(v, beta[next + s + 1]);
+                    }
+                    if (s + 2 < Lb && 0.0f < skip[size_t(b) * L + s + 2]) {
+                        v = lae(v, beta[next + s + 2]);
+                    }
+                    beta[row + s] = v + emit[row + s];
+                }
+                threadgroup_barrier(mem_flags::mem_device);
+            }
+            float c = cot[b];
+            for (int i = int(tid); i < Tb * L; i += int(nth)) {
+                int s = i % L;
+                if (Lb <= s) {
+                    continue;
+                }
+                size_t here = base + i;
+                float a = alpha[here];
+                float e = beta[here];
+                if (a == -INFINITY || e == -INFINITY) {
+                    continue;
+                }
+                gemit[here] = c * exp(a + e - emit[here] - total);
+            }
+            """,
+        header: header
+    )
+
+    static func template(_ emit: MLXArray) -> [(String, any KernelTemplateArg)] {
+        return [("T", emit.dim(1)), ("L", emit.dim(2))]
+    }
+
+    static func forward(_ emit: MLXArray, _ skip: MLXArray, _ tlen: MLXArray, _ slen: MLXArray) -> [MLXArray] {
+        let batch = emit.dim(0)
+        return forwardKernel(
+            [emit, skip, tlen, slen], template: template(emit),
+            grid: (batch * threadsPerUtterance, 1, 1), threadGroup: (threadsPerUtterance, 1, 1),
+            outputShapes: [emit.shape, [batch]], outputDTypes: [.float32, .float32]
+        )
+    }
+
+    /// Inputs: emit [B, T, L] (log-probabilities at the extended label positions), skip [B, L], frames [B], extended
+    /// lengths [B]. Output: log-likelihood [B].
+    nonisolated(unsafe) static let function = CustomFunction {
+        Forward { inputs in
+            return [forward(inputs[0], inputs[1], inputs[2], inputs[3])[1]]
+        }
+        VJP { primals, cotangents in
+            let emit = primals[0]
+            let forwardOutputs = forward(emit, primals[1], primals[2], primals[3])
+            let grads = backwardKernel(
+                [emit, primals[1], primals[2], primals[3], forwardOutputs[0], forwardOutputs[1], cotangents[0]], template: template(emit),
+                grid: (emit.dim(0) * threadsPerUtterance, 1, 1), threadGroup: (threadsPerUtterance, 1, 1),
+                outputShapes: [emit.shape, emit.shape], outputDTypes: [.float32, .float32]
+            )
+            return [grads[0], MLXArray.zeros(like: primals[1]), MLXArray.zeros(like: primals[2]), MLXArray.zeros(like: primals[3])]
+        }
+    }
+
+    /// Log-probabilities at the extended label positions, [B, T, Lmax], from logits [B, T, V].
+    public static func emissions(logits: MLXArray, targets: ExtendedTargets) -> MLXArray {
+        let logProbs = logSoftmax(logits, axis: -1)
+        let index = broadcast(targets.extTargets.expandedDimensions(axis: 1),
+                              to: [logits.dim(0), logits.dim(1), targets.extTargets.dim(1)])
+        return takeAlong(logProbs, index, axis: 2)
     }
 
     /// CTC negative log-likelihood per label: the batch's summed negative log-likelihood over its total label count.
@@ -151,55 +299,103 @@ public enum MLXCTCLoss {
         logits: MLXArray,
         targets: ExtendedTargets
     ) -> MLXArray {
-        let seqLen = logits.shape[1]
-        let logProbs = logSoftmax(logits, axis: -1)
+        return loss(emissions: emissions(logits: logits, targets: targets), targets: targets)
+    }
 
-        // Log-probabilities at each extended label position for frame t, [B, Lmax].
-        func emission(at t: Int) -> MLXArray {
-            let step = logProbs[0..., t, 0...]
-            return takeAlong(step, targets.extTargets, axis: 1)
-        }
-
-        let invalid = targets.validMask .<= 0.0
-
-        // At t = 0 only s = 0 and s = 1 are reachable.
-        var alpha = emission(at: 0)
-        let lengthRange = MLXArray(Array(0..<targets.maxExtendedLength).map { Int32($0) },
-                                   [1, targets.maxExtendedLength])
-        let startReachable = lengthRange .<= MLXArray(Int32(1))
-        alpha = which(startReachable, alpha, MLXArray(negativeInfinity))
-        alpha = which(invalid, MLXArray(negativeInfinity), alpha)
-
-        var t = 1
-        while t < seqLen {
-            let stay = alpha
-            let fromPrev = shiftedRight(alpha, by: 1)
-            let skipRaw = shiftedRight(alpha, by: 2)
-            let skip = which(MLXArray(0.0) .< targets.skipMask, skipRaw, MLXArray(negativeInfinity))
-
-            var next = logAddExp(logAddExp(stay, fromPrev), skip) + emission(at: t)
-            next = which(invalid, MLXArray(negativeInfinity), next)
-
-            // Freeze alpha past each sequence's own length.
-            let active = MLXArray(Int32(t)) .< targets.inputLengths
-            alpha = which(active.expandedDimensions(axis: 1), next, alpha)
-            t += 1
-        }
-
-        // Valid endings: the final blank or the final label.
-        let last1 = takeAlong(alpha, targets.finalIndex1.expandedDimensions(axis: 1), axis: 1)
-            .squeezed(axis: 1)
-        let last2Raw = takeAlong(alpha, targets.finalIndex2.expandedDimensions(axis: 1), axis: 1)
-            .squeezed(axis: 1)
-        let last2 = which(MLXArray(0.0) .< targets.hasSecondFinal, last2Raw, MLXArray(negativeInfinity))
-
-        let logLikelihood = logAddExp(last1, last2)
-        // Infeasible alignments (too few frames for the labels) keep the -1e30 sentinel.
-        // Exclude them from the mean so they do not blow up the loss and gradients.
+    /// `loss` from the log-probabilities at the extended label positions (`emissions`, or `MLXCharacterCTCReadout`).
+    public static func loss(emissions: MLXArray, targets: ExtendedTargets) -> MLXArray {
+        let extendedLengths = targets.finalIndex1.asType(.int32) + MLXArray(Int32(1))
+        let logLikelihood = function([emissions.asType(.float32), targets.skipMask.asType(.float32),
+                                      targets.inputLengths.asType(.int32), extendedLengths])[0]
+        // Infeasible alignments (too few frames for the labels) have -inf and are left out of the mean.
         let feasible = logLikelihood .> MLXArray(negativeInfinity * 0.5)
         let safe = which(feasible, logLikelihood, MLXArray(Float(0.0)))
         let labelCount = maximum(targets.finalIndex1.asType(.float32) * MLXArray(Float(0.5)), MLXArray(Float(1.0)))
         let totalLabels = maximum(sum(which(feasible, labelCount, MLXArray(Float(0.0)))), MLXArray(Float(1.0)))
         return -sum(safe) / totalLabels
+    }
+}
+
+/// Character CTC readout over chunks of frames: the log-probabilities at the extended label positions [B, T, L] from
+/// the encoder output [B, T, D] and a readout W [D, V], b [V], without materializing the [B, T, V] logits (V is 3,021
+/// characters). The logits exist one chunk at a time, in the forward pass and again (recomputed) in the backward pass,
+/// and chunks run one after another (each chunk's input carries a zero from the previous result), as in
+/// `MLXTransducerJoiner`.
+public enum MLXCharacterCTCReadout {
+    public static let chunkFrames = 64
+
+    static func bounds(_ frames: Int) -> [(Int, Int)] {
+        var result: [(Int, Int)] = []
+        var t0 = 0
+        while t0 < frames {
+            result.append((t0, min(frames, t0 + chunkFrames)))
+            t0 += chunkFrames
+        }
+        return result
+    }
+
+    static func chunk(_ enc: MLXArray, _ w: MLXArray, _ bias: MLXArray, _ ext: MLXArray) -> (logits: MLXArray, normalizer: MLXArray, index: MLXArray) {
+        let logits = matmul(enc, w) + bias
+        let normalizer = logSumExp(logits, axis: -1, keepDims: true)
+        let index = broadcast(ext.expandedDimensions(axis: 1), to: [ext.dim(0), enc.dim(1), ext.dim(1)])
+        return (logits, normalizer, index)
+    }
+
+    /// Inputs: enc [B, T, D], W [D, V], b [V], extended targets [B, L] (int32). Output: emissions [B, T, L].
+    nonisolated(unsafe) static let function = CustomFunction {
+        Forward { inputs in
+            var parts: [MLXArray] = []
+            var previous = MLXArray(Float(0.0))
+            for (t0, t1) in bounds(inputs[0].dim(1)) {
+                let c = chunk(inputs[0][0..., t0 ..< t1] + previous, inputs[1], inputs[2], inputs[3])
+                let e = takeAlong(c.logits, c.index, axis: 2) - c.normalizer
+                parts.append(e)
+                previous = e[0, 0, 0] * 0.0
+            }
+            return [concatenated(parts, axis: 1)]
+        }
+        VJP { primals, cotangents in
+            let enc = primals[0]
+            let w = primals[1]
+            let bias = primals[2]
+            let ext = primals[3]
+            let batch = enc.dim(0)
+            let dim = w.dim(0)
+            let vocab = w.dim(1)
+            let positions = ext.dim(1)
+            var gradEnc: [MLXArray] = []
+            var gradW = MLXArray.zeros(like: w)
+            var gradBias = MLXArray.zeros(like: bias)
+            var previous = MLXArray(Float(0.0))
+            for (t0, t1) in bounds(enc.dim(1)) {
+                let frames = t1 - t0
+                let encChunk = enc[0..., t0 ..< t1] + previous
+                let c = chunk(encChunk, w, bias, ext)
+                let gEmit = cotangents[0][0..., t0 ..< t1]
+                let probs = exp(c.logits - c.normalizer)
+                let rows = MLXArray(0 ..< batch).reshaped([batch, 1, 1])
+                let times = MLXArray(0 ..< frames).reshaped([1, frames, 1])
+                let picked = MLXArray.zeros([batch, frames, vocab]).at[
+                    broadcast(rows, to: [batch, frames, positions]), broadcast(times, to: [batch, frames, positions]), c.index
+                ].add(gEmit)
+                let gLogits = picked - gEmit.sum(axis: -1, keepDims: true) * probs
+                let packed = concatenated([
+                    matmul(gLogits, w.transposed()).reshaped([-1]),
+                    matmul(encChunk.reshaped([-1, dim]).transposed(), gLogits.reshaped([-1, vocab])).reshaped([-1]),
+                    gLogits.sum(axes: [0, 1]),
+                ])
+                previous = packed[0] * 0.0
+                let encSize = batch * frames * dim
+                gradEnc.append(packed[0 ..< encSize].reshaped([batch, frames, dim]))
+                gradW = gradW + packed[encSize ..< (encSize + dim * vocab)].reshaped([dim, vocab])
+                gradBias = gradBias + packed[(encSize + dim * vocab)...]
+            }
+            return [concatenated(gradEnc, axis: 1), gradW, gradBias, MLXArray.zeros(like: ext)]
+        }
+    }
+
+    /// Emissions [B, T, L] for `MLXCTCLoss.loss(emissions:targets:)`.
+    public static func emissions(encoded: MLXArray, w: MLXArray, b: MLXArray, targets: MLXCTCLoss.ExtendedTargets) -> MLXArray {
+        return function([encoded, w, b, targets.extTargets.asType(.int32)])[0]
     }
 }

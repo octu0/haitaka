@@ -16,11 +16,17 @@ public final class MLXHawkTrainer: @unchecked Sendable {
     /// With an RNN-T head, the CTC and RNN-T parts of the most recent loss (each at the loss scale, before weighting).
     public private(set) var lastLossParts: [Float] = []
 
-    /// Compiled training steps keyed by padded sequence length (frames rounded up to a multiple of 32).
-    private var compiledSteps: [Int: ([MLXArray]) -> [MLXArray]] = [:]
+    /// Compiled training steps keyed by the shapes of their inputs, so each holds one traced graph; the least recently
+    /// used are dropped beyond `compiledStepLimit` (dropping one frees its graph in MLX).
+    private var compiledSteps = CompiledStepCache(limit: MLXHawkTrainer.compiledStepLimit)
     private var compiledClusterSteps: [Int: ([MLXArray]) -> [MLXArray]] = [:]
-    private var compiledGradSteps: [Int: ([MLXArray]) -> [MLXArray]] = [:]
+    private var compiledGradSteps = CompiledStepCache(limit: MLXHawkTrainer.compiledStepLimit)
     private var compiledApply: (([MLXArray]) -> [MLXArray])? = nil
+    public static let compiledStepLimit = 128
+    /// Steps compiled so far (each new input shape traces a graph).
+    public var compileCount: Int {
+        return compiledSteps.misses + compiledGradSteps.misses
+    }
 
     /// MLX buffer cache limit at the default width. Each padded sequence length needs its own buffers, so the cache
     /// grows without bound; a limit below one step's working set forces reallocation every step and slows training.
@@ -48,6 +54,8 @@ public final class MLXHawkTrainer: @unchecked Sendable {
     public static let timeMaskWidth = 5
     /// With an RNN-T head, the loss is this times the per-label RNN-T loss plus the rest times the CTC loss.
     public static let transducerWeight: Float = 0.7
+    /// With a character head: the loss is this times the character CTC loss plus the rest times the kana loss.
+    public static let characterWeight: Float = 0.15
     /// Label positions of the RNN-T lattice are padded to a multiple of this, so compiled steps are reused.
     public static let transducerLabelStep = 16
 
@@ -89,11 +97,13 @@ public final class MLXHawkTrainer: @unchecked Sendable {
         featuresBatch: [[[Float]]],
         targetsBatch: [[Int]],
         blankId: Int = 0,
+        characterTargets: [[Int]]? = nil,
         compiled: Bool = true
     ) -> Float {
         // An empty target (noise only) trains the all-blank path.
         var validFeatures: [[[Float]]] = []
         var validTargets: [[Int]] = []
+        var validCharacters: [[Int]] = []
         var frameCounts: [Int] = []
         var b = 0
         while b < featuresBatch.count {
@@ -101,6 +111,7 @@ public final class MLXHawkTrainer: @unchecked Sendable {
             if 0 < frames {
                 validFeatures.append(featuresBatch[b])
                 validTargets.append(targetsBatch[b])
+                validCharacters.append(characterTargets?[b] ?? [])
                 frameCounts.append(frames)
             }
             b += 1
@@ -118,6 +129,11 @@ public final class MLXHawkTrainer: @unchecked Sendable {
         var inputCount = transducerBase
         if useTransducer {
             inputCount += 3
+        }
+        let useCharacters = network.characterHead.isEmpty != true && characterTargets != nil
+        let characterBase = inputCount
+        if useCharacters {
+            inputCount += 7
         }
         let interAfter = interCTCAfter
         let consistencyW = consistencyWeight
@@ -162,6 +178,24 @@ public final class MLXHawkTrainer: @unchecked Sendable {
                 parts = [stopGradient(loss), stopGradient(perLabel)]
                 loss = loss * MLXArray(1.0 - w) + perLabel * MLXArray(w)
             }
+            if useCharacters {
+                let characterExt = MLXCTCLoss.ExtendedTargets(
+                    extTargets: arrays[characterBase], skipMask: arrays[characterBase + 1], validMask: arrays[characterBase + 2],
+                    finalIndex1: arrays[characterBase + 3], finalIndex2: arrays[characterBase + 4],
+                    hasSecondFinal: arrays[characterBase + 5], inputLengths: arrays[characterBase + 6])
+                // First view only: the auxiliary loss does not need both.
+                var encoded = out.output
+                if consistency {
+                    encoded = encoded[0 ..< (encoded.dim(0) / 2)]
+                }
+                let head = model.characterHead[0]
+                let characterLoss = MLXCTCLoss.loss(
+                    emissions: MLXCharacterCTCReadout.emissions(encoded: encoded, w: head.w, b: head.b, targets: characterExt),
+                    targets: characterExt)
+                let w = MLXHawkTrainer.characterWeight
+                parts.append(stopGradient(characterLoss))
+                loss = loss * MLXArray(1.0 - w) + characterLoss * MLXArray(w)
+            }
             if consistency {
                 let logProbs = logSoftmax(out.logits, axis: -1)
                 // Read from the shape, not captured: a compiled step is reused for batches with other row counts.
@@ -184,7 +218,7 @@ public final class MLXHawkTrainer: @unchecked Sendable {
         let lg = valueAndGrad(model: network, lossFn)
 
         /// Inputs of the rows in `rows` (with their second view for CR-CTC) and their compile key.
-        func inputs(_ rows: Range<Int>, part: Int) -> (arrays: [MLXArray], key: Int) {
+        func inputs(_ rows: Range<Int>, part: Int) -> (arrays: [MLXArray], key: [Int]) {
             var viewFeatures = Array(validFeatures[rows])
             var viewTargets = Array(validTargets[rows])
             var viewCounts = Array(frameCounts[rows])
@@ -205,7 +239,11 @@ public final class MLXHawkTrainer: @unchecked Sendable {
                 labelPositions = transducerArrays[1].dim(1)
                 arrays += transducerArrays
             }
-            return (arrays, maxT * 100_000 + labelPositions)
+            if useCharacters {
+                arrays += MLXCTCLoss.ExtendedTargets(targetsBatch: Array(validCharacters[rows]), frameCounts: Array(frameCounts[rows]),
+                                                     blankId: 0).toArrays()
+            }
+            return (arrays, arrays.flatMap { $0.shape } + [labelPositions])
         }
 
         adamSteps += 1
@@ -228,12 +266,12 @@ public final class MLXHawkTrainer: @unchecked Sendable {
             let prepared = inputs(0 ..< rowCount, part: 0)
             var stepFn: ([MLXArray]) -> [MLXArray] = step
             if compiled {
-                switch compiledSteps[prepared.key] {
+                switch compiledSteps.get(prepared.key) {
                 case .some(let cached):
                     stepFn = cached
                 case .none:
                     let fn = compile(inputs: [network, optimizer], outputs: [network, optimizer], step)
-                    compiledSteps[prepared.key] = fn
+                    compiledSteps.put(prepared.key, fn)
                     stepFn = fn
                 }
             }
@@ -278,12 +316,12 @@ public final class MLXHawkTrainer: @unchecked Sendable {
             let prepared = inputs(rows, part: part)
             var gradFn: ([MLXArray]) -> [MLXArray] = gradStep
             if compiled {
-                switch compiledGradSteps[prepared.key] {
+                switch compiledGradSteps.get(prepared.key) {
                 case .some(let cached):
                     gradFn = cached
                 case .none:
                     let fn = compile(inputs: [network], outputs: [], gradStep)
-                    compiledGradSteps[prepared.key] = fn
+                    compiledGradSteps.put(prepared.key, fn)
                     gradFn = fn
                 }
             }
@@ -497,5 +535,43 @@ public final class MLXHawkTrainer: @unchecked Sendable {
             b += 1
         }
         return (MLXArray(flat, [batch.count, maxT, inDim]), maxT)
+    }
+}
+
+/// Compiled steps keyed by input shapes, keeping the `limit` most recently used.
+struct CompiledStepCache {
+    let limit: Int
+    private var entries: [[Int]: ([MLXArray]) -> [MLXArray]] = [:]
+    private var lastUse: [[Int]: Int] = [:]
+    private var clock = 0
+    private(set) var misses = 0
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    mutating func get(_ key: [Int]) -> (([MLXArray]) -> [MLXArray])? {
+        guard let fn = entries[key] else {
+            return nil
+        }
+        clock += 1
+        lastUse[key] = clock
+        return fn
+    }
+
+    mutating func put(_ key: [Int], _ fn: @escaping ([MLXArray]) -> [MLXArray]) {
+        misses += 1
+        clock += 1
+        entries[key] = fn
+        lastUse[key] = clock
+        if limit < entries.count, let oldest = lastUse.min(by: { $0.value < $1.value })?.key {
+            entries[oldest] = nil
+            lastUse[oldest] = nil
+        }
+    }
+
+    mutating func removeAll() {
+        entries.removeAll()
+        lastUse.removeAll()
     }
 }

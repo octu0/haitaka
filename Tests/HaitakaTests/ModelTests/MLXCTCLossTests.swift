@@ -1,5 +1,6 @@
 import XCTest
 import MLX
+import MLXNN
 @testable import Haitaka
 
 final class MLXCTCLossTests: XCTestCase {
@@ -174,5 +175,77 @@ final class MLXCTCLossTests: XCTestCase {
         }
         let empty = MLXCTCLoss.ExtendedTargets(targetsBatch: [[], []], frameCounts: [frames, frames], blankId: 0)
         XCTAssertEqual(MLXCTCLoss.loss(logits: logits, targets: empty).item(Float.self), expected / 2.0, accuracy: 1e-3)
+    }
+
+    /// The kernel's gradient w.r.t. the logits matches the reference gradient, across a batch with different lengths.
+    func testGradientMatchesReference() {
+        let vocab = 6
+        let cases: [(frames: Int, labels: [Int])] = [(9, [1, 2, 3]), (7, [2, 2]), (5, [])]
+        let width = 9
+        var flat = [Float](repeating: 0.0, count: cases.count * width * vocab)
+        var i = 0
+        while i < flat.count {
+            flat[i] = Float((i * 7 + 3) % 11) * 0.17 - 0.8
+            i += 1
+        }
+        let logits = MLXArray(flat, [cases.count, width, vocab])
+        let ext = MLXCTCLoss.ExtendedTargets(targetsBatch: cases.map { $0.labels }, frameCounts: cases.map { $0.frames }, blankId: 0)
+        let grad = MLX.grad { (x: MLXArray) -> MLXArray in MLXCTCLoss.loss(logits: x, targets: ext) }(logits)
+        let logProbs = logSoftmax(logits, axis: -1)
+        var labelTotal: Float = 0.0
+        for c in cases {
+            labelTotal += Float(max(1, c.labels.count))
+        }
+        for (b, c) in cases.enumerated() {
+            var rows: [[Float]] = []
+            var t = 0
+            while t < c.frames {
+                rows.append(logProbs[b, t].asArray(Float.self))
+                t += 1
+            }
+            let expected = CTCLossCalculator(blankId: 0).computeLossAndGradients(logProbs: rows, targets: c.labels).gradients
+            t = 0
+            while t < width {
+                let actual = grad[b, t].asArray(Float.self)
+                var v = 0
+                while v < vocab {
+                    var want: Float = 0.0
+                    if t < c.frames {
+                        want = expected[t][v] / labelTotal
+                    }
+                    XCTAssertEqual(actual[v], want, accuracy: 1e-4, "b=\(b) t=\(t) v=\(v)")
+                    v += 1
+                }
+                t += 1
+            }
+        }
+    }
+
+    /// The chunked character readout gives the same emissions and gradients as reading the full logits.
+    func testCharacterReadoutMatchesFullLogits() {
+        let batch = 2
+        let frames = 70
+        let dim = 8
+        let vocab = 13
+        MLXRandom.seed(3)
+        let enc = MLXRandom.normal([batch, frames, dim])
+        let w = MLXRandom.normal([dim, vocab]) * 0.5
+        let b = MLXRandom.normal([vocab]) * 0.1
+        let ext = MLXCTCLoss.ExtendedTargets(targetsBatch: [[4, 5, 5, 7], [2, 9]], frameCounts: [frames, 50], blankId: 0)
+        func full(_ e: MLXArray, _ w: MLXArray, _ b: MLXArray) -> MLXArray {
+            return MLXCTCLoss.loss(logits: matmul(e, w) + b, targets: ext)
+        }
+        func chunked(_ e: MLXArray, _ w: MLXArray, _ b: MLXArray) -> MLXArray {
+            return MLXCTCLoss.loss(emissions: MLXCharacterCTCReadout.emissions(encoded: e, w: w, b: b, targets: ext), targets: ext)
+        }
+        XCTAssertEqual(chunked(enc, w, b).item(Float.self), full(enc, w, b).item(Float.self), accuracy: 1e-4)
+        let pairs: [(MLXArray, MLXArray)] = [
+            (MLX.grad { (x: MLXArray) -> MLXArray in full(x, w, b) }(enc), MLX.grad { (x: MLXArray) -> MLXArray in chunked(x, w, b) }(enc)),
+            (MLX.grad { (x: MLXArray) -> MLXArray in full(enc, x, b) }(w), MLX.grad { (x: MLXArray) -> MLXArray in chunked(enc, x, b) }(w)),
+            (MLX.grad { (x: MLXArray) -> MLXArray in full(enc, w, x) }(b), MLX.grad { (x: MLXArray) -> MLXArray in chunked(enc, w, x) }(b)),
+        ]
+        for (k, pair) in pairs.enumerated() {
+            XCTAssertLessThan(abs(pair.0 - pair.1).max().item(Float.self), 1e-4, "gradient \(k)")
+        }
     }
 }

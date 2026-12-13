@@ -546,6 +546,10 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
     public var bOut: MLXArray
     /// RNN-T head trained jointly with the CTC readout (empty for CTC-only models).
     public var transducer: [MLXTransducerHead]
+    /// Training-only character CTC readout of the last layer (see `MLXHawkTrainer.characterWeight`); empty: none.
+    public var characterHead: [MLXCharacterReadout] = []
+    /// Convolution stem before `wIn` (empty: none). A fresh network gets one with `HAITAKA_STEM=conv2d`.
+    public var stem: [MLXConvStem] = []
 
     public init(
         inputDim: Int,
@@ -604,6 +608,18 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
             self.transducer = [MLXTransducerHead(modelDim: modelDim, outputDim: outputDim)]
         }
         super.init()
+        if ProcessInfo.processInfo.environment["HAITAKA_STEM"] == "conv2d" {
+            self.stem = [MLXConvStem(channels: MLXConvStem.defaultChannels)]
+        }
+    }
+
+    /// The stacked features [B, T, inputDim] (through the stem, if any) projected to [B, T, modelDim].
+    public func project(_ features: MLXArray) -> MLXArray {
+        var f = features
+        if let s = stem.first {
+            f = s(f)
+        }
+        return matmul(f, wIn) + bIn
     }
 
     /// Network with the default shape (`HawkShape`) on the standard feature input.
@@ -641,6 +657,10 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
             attentionWindows: weights.attention.map { $0.window },
             transducer: weights.transducer != nil
         )
+        stem = []
+        if let sw = weights.stem {
+            stem = [MLXConvStem(channels: sw.channels)]
+        }
         importWeights(from: weights)
     }
 
@@ -665,7 +685,7 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
     /// and its attention blocks, for intermediate CTC.
     public func logitsWithIntermediate(_ features: MLXArray, frameCounts: MLXArray? = nil, intermediateAfter: [Int])
         -> (output: MLXArray, logits: MLXArray, intermediate: [MLXArray]) {
-        var x = matmul(features, wIn) + bIn
+        var x = project(features)
         var frameMask: MLXArray? = nil
         if let counts = frameCounts, 0 < convRight {
             let positions = MLXArray(0..<features.shape[1]).reshaped([1, features.shape[1], 1])
@@ -692,7 +712,7 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
     /// last layer is shaped by the CTC readout and repeats the kana; the middle layer keeps more of the sound. Also the
     /// CTC logits.
     public func listenFrames(_ features: MLXArray, frameCounts: MLXArray? = nil) -> (frames: MLXArray, logits: MLXArray) {
-        var x = matmul(features, wIn) + bIn
+        var x = project(features)
         var frameMask: MLXArray? = nil
         if let counts = frameCounts, 0 < convRight {
             let positions = MLXArray(0..<features.shape[1]).reshaped([1, features.shape[1], 1])
@@ -718,7 +738,7 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
 
     /// Residual stream [B, T, modelDim] after the first `layerCount` layers.
     public func hidden(_ features: MLXArray, frameCounts: MLXArray? = nil, layerCount: Int) -> MLXArray {
-        var x = matmul(features, wIn) + bIn
+        var x = project(features)
         var frameMask: MLXArray? = nil
         if let counts = frameCounts, 0 < convRight {
             let positions = MLXArray(0..<features.shape[1]).reshaped([1, features.shape[1], 1])
@@ -809,6 +829,13 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
             items.append((p + "wMLPDown", MLXArray(aw.wMLPDown, [m, d])))
             b += 1
         }
+        if let sw = w.stem, stem.isEmpty != true {
+            let c = sw.channels
+            items.append(("stem.0.w1", MLXArray(sw.w1, [c, 3, 3, HawkStemWeights.inputChannels])))
+            items.append(("stem.0.b1", MLXArray(sw.b1, [c])))
+            items.append(("stem.0.w2", MLXArray(sw.w2, [c, 3, 3, c])))
+            items.append(("stem.0.b2", MLXArray(sw.b2, [c])))
+        }
         update(parameters: ModuleParameters.unflattened(items))
         eval(self)
     }
@@ -858,6 +885,9 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
                     wEnc: values(head.wEnc), bEnc: values(head.bEnc), wPred: values(head.wPred),
                     wJoint: values(head.wJoint), bJoint: values(head.bJoint)
                 )
+            },
+            stem: stem.first.map { st in
+                HawkStemWeights(channels: st.b1.dim(0), w1: values(st.w1), b1: values(st.b1), w2: values(st.w2), b2: values(st.b2))
             }
         )
     }
@@ -867,7 +897,7 @@ extension MLXHawkNetwork {
     /// The listen frames' inputs below layer `first` (> the middle layer, `listenFrames`): the residual stream entering
     /// layer `first`, the middle layer's normalized output and the frame mask. For training the layers from `first` on.
     public func listenLower(_ features: MLXArray, frameCounts: MLXArray?, first: Int) -> (x: MLXArray, middle: MLXArray, frameMask: MLXArray?) {
-        var x = matmul(features, wIn) + bIn
+        var x = project(features)
         var frameMask: MLXArray? = nil
         if let counts = frameCounts, 0 < convRight {
             let positions = MLXArray(0..<features.shape[1]).reshaped([1, features.shape[1], 1])
@@ -923,5 +953,58 @@ public final class MLXHawkTop: Module, @unchecked Sendable {
         }
         let lastNormed = h * rsqrt(mean(h * h, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon)
         return ((middle + lastNormed) * 0.5, h)
+    }
+}
+
+/// A linear readout of the normalized last-layer output to characters, for an auxiliary character CTC loss.
+public final class MLXCharacterReadout: Module, @unchecked Sendable {
+    public var w: MLXArray
+    public var b: MLXArray
+
+    public init(modelDim: Int, characters: Int) {
+        let bound = sqrt(3.0 / Float(modelDim))
+        w = MLXRandom.uniform(low: -bound, high: bound, [modelDim, characters])
+        b = MLXArray.zeros([characters])
+        super.init()
+    }
+
+    public func callAsFunction(_ normed: MLXArray) -> MLXArray {
+        return matmul(normed, w) + b
+    }
+}
+
+/// Convolution stem: the 4 stacked 10 ms hops of each frame, mel and delta as two channels over 64 mel bins, go through
+/// two 3×3 convolutions with stride 2 in time and frequency (causal in time: each output sees its own and earlier hops),
+/// GELU after each, giving 16 bins × `channels` per 40 ms frame, which `wIn` then projects. The frequency kernels are
+/// shared across bins, so a pattern shifted in frequency (another voice) meets the same filters.
+public final class MLXConvStem: Module, @unchecked Sendable {
+    public static let defaultChannels = 32
+    public var w1: MLXArray
+    public var b1: MLXArray
+    public var w2: MLXArray
+    public var b2: MLXArray
+
+    public init(channels: Int) {
+        let bound1 = sqrt(3.0 / Float(9 * HawkStemWeights.inputChannels))
+        w1 = MLXRandom.uniform(low: -bound1, high: bound1, [channels, 3, 3, HawkStemWeights.inputChannels])
+        b1 = MLXArray.zeros([channels])
+        let bound2 = sqrt(3.0 / Float(9 * channels))
+        w2 = MLXRandom.uniform(low: -bound2, high: bound2, [channels, 3, 3, channels])
+        b2 = MLXArray.zeros([channels])
+        super.init()
+    }
+
+    /// features [B, T, 4 × 128] → [B, T, 16 × channels].
+    public func callAsFunction(_ features: MLXArray) -> MLXArray {
+        let b = features.dim(0)
+        let t = features.dim(1)
+        let mel = StreamingFeatureFrontEnd.melChannels
+        let hops = features.reshaped([b, t * StreamingFeatureFrontEnd.frameStack, 2, mel]).transposed(0, 1, 3, 2)
+        func layer(_ x: MLXArray, _ w: MLXArray, _ bias: MLXArray) -> MLXArray {
+            let padded = concatenated([MLXArray.zeros([x.dim(0), 2, x.dim(2), x.dim(3)]), x], axis: 1)
+            return gelu(conv2d(padded, w, stride: [2, 2], padding: [0, 1]) + bias)
+        }
+        let h = layer(layer(hops, w1, b1), w2, b2)
+        return h.reshaped([b, t, h.dim(2) * h.dim(3)])
     }
 }

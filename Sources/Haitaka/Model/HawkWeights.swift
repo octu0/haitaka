@@ -101,6 +101,8 @@ public struct HawkWeights: Sendable, Equatable {
     public let vocabularyCharacters: String?
     /// RNN-T head of the training-only auxiliary loss, saved so training can continue; inference ignores it.
     public let transducer: HawkTransducerWeights?
+    /// Convolution stem before `wIn` (see `MLXConvStem`); nil: the stacked features go straight into `wIn`.
+    public let stem: HawkStemWeights?
 
     /// RG-LRU decay exponent c: a_t = σ(Λ)^(c·r_t).
     public static let decayExponent: Float = 8.0
@@ -128,10 +130,12 @@ public struct HawkWeights: Sendable, Equatable {
         attention: [HawkAttentionLayerWeights] = [],
         attentionHeads: Int = 0,
         attentionWindow: Int = 0,
-        transducer: HawkTransducerWeights? = nil
+        transducer: HawkTransducerWeights? = nil,
+        stem: HawkStemWeights? = nil
     ) {
         self.inputDim = inputDim
         self.transducer = transducer
+        self.stem = stem
         self.attention = attention
         self.attentionHeads = attentionHeads
         self.attentionWindow = attentionWindow
@@ -299,6 +303,15 @@ public struct HawkWeights: Sendable, Equatable {
                 ("transducer.bJoint", T(shape: [outputDim], values: head.bJoint)),
             ]
         }
+        if let stem {
+            metadata["stem.channels"] = "\(stem.channels)"
+            tensors += [
+                ("stem.w1", T(shape: [stem.channels, 3, 3, HawkStemWeights.inputChannels], values: stem.w1)),
+                ("stem.b1", T(shape: [stem.channels], values: stem.b1)),
+                ("stem.w2", T(shape: [stem.channels, 3, 3, stem.channels], values: stem.w2)),
+                ("stem.b2", T(shape: [stem.channels], values: stem.b2)),
+            ]
+        }
         try SafeTensors.write(tensors, metadata: metadata, to: url)
     }
 
@@ -347,6 +360,11 @@ public struct HawkWeights: Sendable, Equatable {
                 wEnc: try values(p + "wEnc"), bEnc: try values(p + "bEnc"), wPred: try values(p + "wPred"),
                 wJoint: try values(p + "wJoint"), bJoint: try values(p + "bJoint"))
         }
+        var stem: HawkStemWeights? = nil
+        if metadata["stem.channels"] != nil {
+            stem = HawkStemWeights(channels: try size("stem.channels"), w1: try values("stem.w1"), b1: try values("stem.b1"),
+                                   w2: try values("stem.w2"), b2: try values("stem.b2"))
+        }
         return HawkWeights(
             inputDim: try size("inputDim"), modelDim: try size("modelDim"), rnnDim: try size("rnnDim"), mlpDim: try size("mlpDim"),
             heads: try size("heads"), convWidth: try size("convWidth"), convRight: try size("convRight"),
@@ -354,7 +372,26 @@ public struct HawkWeights: Sendable, Equatable {
             finalNorm: try values("finalNorm"), wOut: try values("wOut"), bOut: try values("bOut"),
             vocabularyCharacters: metadata["vocabularyCharacters"], attention: attention,
             attentionHeads: try size("attentionHeads"), attentionWindow: try size("attentionWindow"),
-            transducer: transducer)
+            transducer: transducer, stem: stem)
+    }
+}
+
+/// Weights of the convolution stem: two 3×3 convolutions (stride 2 in time and frequency, causal in time) over the
+/// 10 ms mel and delta channels, so 4 hops × 64 channels become 16 × `channels` per 40 ms frame (`MLXConvStem`).
+public struct HawkStemWeights: Sendable, Equatable {
+    public static let inputChannels = 2
+    public let channels: Int
+    public let w1: [Float]   // [channels, 3, 3, 2] (out, time, frequency, in)
+    public let b1: [Float]   // [channels]
+    public let w2: [Float]   // [channels, 3, 3, channels]
+    public let b2: [Float]   // [channels]
+
+    public init(channels: Int, w1: [Float], b1: [Float], w2: [Float], b2: [Float]) {
+        self.channels = channels
+        self.w1 = w1
+        self.b1 = b1
+        self.w2 = w2
+        self.b2 = b2
     }
 }
 

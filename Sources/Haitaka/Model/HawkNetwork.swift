@@ -44,6 +44,7 @@ public final class HawkNetwork: @unchecked Sendable {
 
     public init(weights: HawkWeights) {
         precondition(weights.modelDim % 8 == 0 && weights.rnnDim % 8 == 0 && weights.mlpDim % 8 == 0, "widths must be multiples of 8")
+        precondition(weights.stem == nil, "the CPU network does not run the convolution stem yet")
         self.weights = weights
         let half = weights.attentionHeadDim / 2
         self.attentionFrequencies = (0..<half).map { pow(10000.0, -2.0 * Double($0) / Double(weights.attentionHeadDim)) }

@@ -171,23 +171,27 @@ public struct KanjiConverter: Sendable {
 
     /// Rewrites number notation the tokenizer cannot read: thousands separators are dropped (3,000 → 3000), decimals become
     /// 「点」 plus digit-by-digit kana (8.5 → 8点ご, read はってんご through counter sandhi), and 「%」 becomes 「パーセント」.
+    /// The rules of `spellOutNumberNotation`, compiled once (compiling per sentence dominated label preparation).
+    nonisolated(unsafe) static let numberNotationRules: [(NSRegularExpression, (NSTextCheckingResult, NSString) -> String)] = [
+        ("(?<=\\d)[,，](?=\\d{3}(?!\\d))", { (_: NSTextCheckingResult, _: NSString) -> String in "" }),
+        ("(?<![\\d.．])(\\d+)[.．](\\d+)(?![\\d.．])", { (m: NSTextCheckingResult, ns: NSString) -> String in
+            var r = ns.substring(with: m.range(at: 1)) + "点"
+            for v in digitValues(ns.substring(with: m.range(at: 2))) ?? [] {
+                r += digitKana[v]
+            }
+            return r
+        }),
+        ("[%％]", { (_: NSTextCheckingResult, _: NSString) -> String in "パーセント" }),
+    ].compactMap { (pattern: String, replace: @escaping (NSTextCheckingResult, NSString) -> String) in
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return nil
+        }
+        return (regex, replace)
+    }
+
     static func spellOutNumberNotation(_ text: String) -> String {
         var result = text
-        let rules: [(String, (NSTextCheckingResult, NSString) -> String)] = [
-            ("(?<=\\d)[,，](?=\\d{3}(?!\\d))", { _, _ in "" }),
-            ("(?<![\\d.．])(\\d+)[.．](\\d+)(?![\\d.．])", { m, ns in
-                var r = ns.substring(with: m.range(at: 1)) + "点"
-                for v in digitValues(ns.substring(with: m.range(at: 2))) ?? [] {
-                    r += digitKana[v]
-                }
-                return r
-            }),
-            ("[%％]", { _, _ in "パーセント" }),
-        ]
-        for (pattern, replace) in rules {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else {
-                continue
-            }
+        for (regex, replace) in numberNotationRules {
             let ns = result as NSString
             for m in regex.matches(in: result, range: NSRange(location: 0, length: ns.length)).reversed() {
                 result = (result as NSString).replacingCharacters(in: m.range, with: replace(m, ns))
@@ -1031,14 +1035,15 @@ public struct KanjiConverter: Sendable {
         return result
     }
 
+    nonisolated(unsafe) static let stretchedOkuriganaPattern = try? NSRegularExpression(pattern: "([\\p{Han}]+)ー([\\p{Hiragana}]+)")
+
     /// Rewrites 「漢字ー送り仮名」 (痛ーい, 凄ーい) as kana with the stretch after the stem (いたーい). Left as is, the
     /// tokenizer reads the kanji alone (痛 → つう) and the result becomes 「つーーい」.
     func stretchedOkurigana(_ text: String) -> String {
         guard text.contains("ー") else {
             return text
         }
-        let pattern = try? NSRegularExpression(pattern: "([\\p{Han}]+)ー([\\p{Hiragana}]+)")
-        guard let regex = pattern else {
+        guard let regex = Self.stretchedOkuriganaPattern else {
             return text
         }
         let ns = text as NSString
