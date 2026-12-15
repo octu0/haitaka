@@ -57,7 +57,8 @@ func runCharCTC(options: [String: [String]], positional: [String]) throws {
         fail("kanatext charctc: training needs one train manifest")
     }
     Device.setDefault(device: .gpu)
-    MLX.GPU.set(cacheLimit: SpeechDefaults.cacheLimitBytes)
+    MemoryWatch.limitMLX(cache: SpeechDefaults.cacheLimitBytes)
+    var memoryWatch = MemoryWatch()
     MLXRandom.seed(Defaults.seed)
 
     let weights = try HawkWeights.load(from: URL(fileURLWithPath: acousticPath))
@@ -191,6 +192,7 @@ func runCharCTC(options: [String: [String]], positional: [String]) throws {
             eval(adapter, optimizer, loss)
             lossSum += loss[0].item(Float.self)
             if step % SpeechDefaults.logEvery == 0 {
+                print(memoryWatch.report(step: step))
                 print(String(format: "  step %d: loss %.4f (%.0f s into the epoch, peak %d MB)", step, lossSum / Float(bi + 1),
                              CFAbsoluteTimeGetCurrent() - start, MLX.GPU.peakMemory >> 20))
             }

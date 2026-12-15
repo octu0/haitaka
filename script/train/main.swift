@@ -12,50 +12,9 @@ print("=== haitaka train / eval ===")
 print("==================================================")
 
 /// Training and evaluation defaults. Edit these values directly instead of adding command-line options.
-/// System memory pressure seen from the training loop: swap traffic since the last reading and this process's physical
-/// footprint (which includes the MLX buffers on the GPU, unlike the resident size).
-struct MemoryWatch {
-    var swapIns: UInt64 = 0
-    var swapOuts: UInt64 = 0
-
-    static func counters() -> (ins: UInt64, outs: UInt64) {
-        var info = vm_statistics64()
-        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
-        let result = withUnsafeMutablePointer(to: &info) { ptr in
-            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count) }
-        }
-        if result != KERN_SUCCESS {
-            return (0, 0)
-        }
-        return (UInt64(info.swapins), UInt64(info.swapouts))
-    }
-
-    static func footprintMB() -> Int {
-        return processFootprint() >> 20
-    }
-
-    init() {
-        let c = Self.counters()
-        swapIns = c.ins
-        swapOuts = c.outs
-    }
-
-    /// Pages swapped in and out since the last call.
-    mutating func delta() -> (ins: UInt64, outs: UInt64) {
-        let c = Self.counters()
-        let d = (ins: c.ins &- swapIns, outs: c.outs &- swapOuts)
-        swapIns = c.ins
-        swapOuts = c.outs
-        return d
-    }
-}
-
 enum Defaults {
     /// Steps between memory reports in the log (swap traffic, footprint, MLX peak).
     static let memoryReportEvery = 500
-    /// Limit on MLX's total memory (active plus cache); allocations wait or reuse buffers beyond it instead of
-    /// pushing the system into swap.
-    static let mlxMemoryLimit = 40 << 30
     /// Longest utterance used for training (40 ms frames, 60 s).
     static let maxTrainFrames = 1500
 
@@ -441,9 +400,9 @@ if 0 < epochs {
         print("  character CTC auxiliary loss: \(characters.output.count) characters, weight \(MLXHawkTrainer.characterWeight)")
     }
     let trainer = MLXHawkTrainer(network: mlxNetwork, learningRate: Defaults.lrMax, meanLabelCount: meanLabelCount)
-    MLX.Memory.memoryLimit = Defaults.mlxMemoryLimit
+    MLX.Memory.memoryLimit = MemoryWatch.mlxMemoryLimit
     var memoryWatch = MemoryWatch()
-    print("  MLX memory limit \(Defaults.mlxMemoryLimit >> 30) GB, cache limit \(MLX.Memory.cacheLimit >> 30) GB")
+    print("  MLX memory limit \(MemoryWatch.mlxMemoryLimit >> 30) GB, cache limit \(MLX.Memory.cacheLimit >> 30) GB")
     trainer.interCTCAfter = interCTCAfter
     if interCTCAfter.isEmpty != true {
         print("  intermediate CTC after layers \(interCTCAfter) (weight \(MLXHawkTrainer.interCTCWeight))")

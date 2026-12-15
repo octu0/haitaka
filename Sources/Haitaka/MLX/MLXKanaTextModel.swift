@@ -132,12 +132,15 @@ public struct KanaTextShape: Codable, Sendable {
     public var kanaInput = true
     /// Width of the acoustic model output the decoder also attends to; 0 when it does not listen.
     public var audioDim = 0
+    /// Decoder layers followed by causal local self-attention over the text written so far, and its window.
+    public var decoderAttentionAfter: [Int] = []
+    public var decoderAttentionWindow = 128
 
     public init() {}
 
     enum CodingKeys: String, CodingKey {
         case modelDim, rnnDim, mlpDim, heads, convWidth, encoderLayers, encoderAttentionAfter, attentionWindow, decoderLayers
-        case kanaInput, audioDim
+        case kanaInput, audioDim, decoderAttentionAfter, decoderAttentionWindow
     }
 
     public init(from decoder: Decoder) throws {
@@ -153,6 +156,8 @@ public struct KanaTextShape: Codable, Sendable {
         decoderLayers = try c.decode(Int.self, forKey: .decoderLayers)
         kanaInput = try c.decodeIfPresent(Bool.self, forKey: .kanaInput) ?? true
         audioDim = try c.decodeIfPresent(Int.self, forKey: .audioDim) ?? 0
+        decoderAttentionAfter = try c.decodeIfPresent([Int].self, forKey: .decoderAttentionAfter) ?? []
+        decoderAttentionWindow = try c.decodeIfPresent(Int.self, forKey: .decoderAttentionWindow) ?? 128
     }
 }
 
@@ -382,6 +387,7 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
     var encoderAttention: [MLXHawkAttentionLayer]
     public var encoderNorm: MLXArray
     var decoder: [MLXHawkLayer]
+    var decoderAttention: [MLXHawkAttentionLayer]
     var cross: [MLXKanaTextCrossAttention]
     var listen: [MLXKanaTextCrossAttention]
     public var decoderNorm: MLXArray
@@ -410,8 +416,12 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
                                   window: shape.attentionWindow, residualScale: 1.0 / sqrt(Float(2 * encoderBlocks)))
         }
         encoderNorm = MLXArray.ones([d])
-        let decoderBlocks = 2 * shape.decoderLayers
+        let decoderBlocks = 2 * shape.decoderLayers + shape.decoderAttentionAfter.count
         decoder = (0..<shape.decoderLayers).map { _ in hawk(decoderBlocks) }
+        decoderAttention = shape.decoderAttentionAfter.map { after in
+            MLXHawkAttentionLayer(after: after, modelDim: d, mlpDim: shape.mlpDim, heads: shape.heads, kvHeads: 1,
+                                  window: shape.decoderAttentionWindow, residualScale: 1.0 / sqrt(Float(decoderBlocks)), zeroOutput: true)
+        }
         var crossLayers = 0
         if shape.kanaInput {
             crossLayers = shape.decoderLayers
@@ -456,6 +466,9 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
         var i = 0
         while i < decoder.count {
             h = decoder[i](h, frameMask: nil)
+            for a in decoderAttention where a.after == i {
+                h = a(h)
+            }
             if let memory, let mask, i < cross.count {
                 let (k, v) = cross[i].keysValues(memory)
                 h = cross[i](h, keys: k, values: v, mask: mask)
@@ -486,14 +499,30 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
         }
     }
 
+    /// Keys and values of each decoder attention block for the steps so far, [B, steps (at most the window), headDim].
+    public func initialAttentionCache(_ b: Int) -> [(keys: MLXArray, values: MLXArray)] {
+        return decoderAttention.map { a in
+            let hd = a.wK.shape[1]
+            return (MLXArray.zeros([b, 0, hd]), MLXArray.zeros([b, 0, hd]))
+        }
+    }
+
     /// One decoder step: token [B] → logits [B, V]. `mask` [B, 1, 1, S] selects each row's current unit; `audioMask`
     /// [B, 1, 1, F] its acoustic frames.
     public func step(_ token: MLXArray, states: inout [HawkStepState], keysValues: [(MLXArray, MLXArray)], mask: MLXArray?,
-                     audioKeysValues: [(MLXArray, MLXArray)] = [], audioMask: MLXArray? = nil) -> MLXArray {
+                     audioKeysValues: [(MLXArray, MLXArray)] = [], audioMask: MLXArray? = nil,
+                     attentionCache: inout [(keys: MLXArray, values: MLXArray)], position: Int) -> MLXArray {
         var h = outputEmbedding[token]
         var i = 0
         while i < decoder.count {
             h = decoder[i].step(h, state: &states[i])
+            var b = 0
+            while b < decoderAttention.count {
+                if decoderAttention[b].after == i {
+                    h = decoderAttention[b].step(h, cache: &attentionCache[b], position: position)
+                }
+                b += 1
+            }
             if let mask, i < keysValues.count {
                 h = cross[i](h.expandedDimensions(axis: 1), keys: keysValues[i].0, values: keysValues[i].1, mask: mask).squeezed(axis: 1)
             }
@@ -528,6 +557,8 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
         let kv = cross.map { $0.keysValues(memory) }
         eval(memory)
         var states = initialStates(b)
+        var attentionCache = initialAttentionCache(b)
+        var position = 0
         var unitIndex = [Int](repeating: 0, count: b)
         var produced = [Int](repeating: 0, count: b)
         var outputs = units.map { u in [[Int]](repeating: [], count: u.count) }
@@ -549,10 +580,14 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
                 r += 1
             }
             let mask = MLXArray(maskValues, [b, 1, 1, s])
-            let logits = step(MLXArray(token), states: &states, keysValues: kv, mask: mask)
+            let logits = step(MLXArray(token), states: &states, keysValues: kv, mask: mask, attentionCache: &attentionCache, position: position)
+            position += 1
             let next = argMax(logits, axis: -1).asArray(Int32.self)
             for state in states {
                 eval(state.h, state.conv)
+            }
+            for c in attentionCache {
+                eval(c.keys, c.values)
             }
             r = 0
             while r < b {
@@ -595,16 +630,22 @@ public final class MLXKanaTextModel: Module, @unchecked Sendable {
             eval(k, v)
         }
         var states = initialStates(b)
+        var attentionCache = initialAttentionCache(b)
+        var position = 0
         var outputs = [[Int]](repeating: [], count: b)
         var done = limits.map { $0 <= 0 }
         var cut = 0
         var token = [Int32](repeating: Int32(KanaTextVocabulary.bos), count: b)
         while done.contains(false) {
             let logits = step(MLXArray(token), states: &states, keysValues: [], mask: nil, audioKeysValues: audioKV,
-                              audioMask: audioMask)
+                              audioMask: audioMask, attentionCache: &attentionCache, position: position)
+            position += 1
             let next = argMax(logits, axis: -1).asArray(Int32.self)
             for state in states {
                 eval(state.h, state.conv)
+            }
+            for c in attentionCache {
+                eval(c.keys, c.values)
             }
             var r = 0
             while r < b {
