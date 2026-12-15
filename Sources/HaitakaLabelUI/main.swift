@@ -102,25 +102,26 @@ final class CandidateSource: @unchecked Sendable {
     }
 }
 let source = CandidateSource(path: candidatesPath)
+/// The errata file, read from disk on every access: it is also rewritten outside the UI (written back to the subtitles
+/// and emptied), and keeping it in memory would put the old decisions back on the next save.
 final class ErrataStore: @unchecked Sendable {
     private let lock = NSLock()
-    private var errata: LabelErrata
     let path: String
 
     init(path: String) {
         self.path = path
-        self.errata = LabelErrata.load(path: path)
     }
 
     var snapshot: LabelErrata {
         lock.lock()
         defer { lock.unlock() }
-        return errata
+        return LabelErrata.load(path: path)
     }
 
     func update(_ body: (inout LabelErrata) -> Void) throws {
         lock.lock()
         defer { lock.unlock() }
+        var errata = LabelErrata.load(path: path)
         body(&errata)
         try errata.save(path: path)
     }

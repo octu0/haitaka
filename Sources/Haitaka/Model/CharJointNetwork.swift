@@ -13,7 +13,7 @@ public final class CharJointNetwork: @unchecked Sendable {
         /// Decoder candidates scored by CTC per hypothesis and step.
         public var candidates = 8
         /// Weight of the CTC prefix score; the decoder gets the rest.
-        public var ctcWeight: Float = 0.7
+        public var ctcWeight: Float = 0.55
         /// Character n-gram LM fusion: weight of its log-probability and the bonus per character.
         public var lmWeight: Float = 0.2
         public var lengthBonus: Float = 1.5
@@ -136,19 +136,38 @@ public final class CharJointNetwork: @unchecked Sendable {
         bOut = try t("decoder.bOut")
     }
 
-    /// Character n-gram LM over the output vocabulary from text files (one sentence per line).
+    /// Character n-gram LM over the output vocabulary from text files (one sentence per line). Lines are NFKC-folded
+    /// (full-width brackets and digits become the vocabulary's half-width ones) and cut at characters outside the
+    /// vocabulary, so no n-gram joins the text on both sides of a dropped character.
     public static func characterLM(paths: [String], vocabulary: KanaTextVocabulary) -> KanaNgramLM {
         var lines: [[Int]] = []
         for path in paths {
             let whole = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
             for line in whole.split(separator: "\n") {
-                let ids = vocabulary.encodeOutput(String(line)).filter { $0 != KanaTextVocabulary.unknown }
-                if ids.isEmpty != true {
-                    lines.append(ids)
-                }
+                lines += characterLMLines(String(line), vocabulary: vocabulary)
             }
         }
         return KanaNgramLM(lines: lines, order: KanaNgramLM.defaultOrder, vocabularySize: vocabulary.output.count)
+    }
+
+    /// One text line as LM lines: NFKC-folded, split at characters outside the vocabulary.
+    public static func characterLMLines(_ text: String, vocabulary: KanaTextVocabulary) -> [[Int]] {
+        var out: [[Int]] = []
+        var current: [Int] = []
+        for id in vocabulary.encodeOutput(text.precomposedStringWithCompatibilityMapping) {
+            if id == KanaTextVocabulary.unknown {
+                if current.isEmpty != true {
+                    out.append(current)
+                }
+                current = []
+                continue
+            }
+            current.append(id)
+        }
+        if current.isEmpty != true {
+            out.append(current)
+        }
+        return out
     }
 
     // MARK: - Adapter

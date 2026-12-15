@@ -165,19 +165,9 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
 
     var charLM: KanaNgramLM? = nil
     if let paths = options["--char-lm"] {
-        var lines: [[Int]] = []
-        for path in paths {
-            let whole = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
-            for line in whole.split(separator: "\n") {
-                let ids = vocabulary.encodeOutput(String(line)).filter { $0 != KanaTextVocabulary.unknown }
-                if ids.isEmpty != true {
-                    lines.append(ids)
-                }
-            }
-        }
         let start = CFAbsoluteTimeGetCurrent()
-        charLM = KanaNgramLM(lines: lines, order: KanaNgramLM.defaultOrder, vocabularySize: vocabulary.output.count)
-        print(String(format: "character %d-gram LM from %d lines (%.0f s), weight %.2f, bonus %.2f", KanaNgramLM.defaultOrder, lines.count,
+        charLM = CharJointNetwork.characterLM(paths: paths, vocabulary: vocabulary)
+        print(String(format: "character %d-gram LM (%.0f s), weight %.2f, bonus %.2f", KanaNgramLM.defaultOrder,
                      CFAbsoluteTimeGetCurrent() - start, JointBeamDefaults.lmWeight, JointBeamDefaults.lengthBonus))
     }
     let evalSets = (options["--eval"] ?? []).map { (name: (($0 as NSString).lastPathComponent as NSString).deletingPathExtension, samples: readSpeechSamples($0)) }
@@ -437,7 +427,7 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
 enum JointBeamDefaults {
     static let width = 4
     /// Weight of the CTC prefix score; the decoder gets the rest.
-    nonisolated(unsafe) static var ctcWeight: Float = 0.7
+    nonisolated(unsafe) static var ctcWeight: Float = 0.55
     /// Decoder candidates scored by CTC per hypothesis and step.
     static let candidates = 8
     /// Character n-gram LM fusion: weight of its log-probability and the bonus per character.
