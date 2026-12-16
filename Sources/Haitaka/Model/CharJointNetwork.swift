@@ -36,21 +36,6 @@ public final class CharJointNetwork: @unchecked Sendable {
         var wMLPDown: [Float]
     }
 
-    /// Causal local self-attention over the text written so far, after decoder layer `after` (`MLXHawkAttentionLayer`
-    /// with a single key/value head).
-    struct DecoderAttention {
-        var after: Int
-        var norm1: [Float]
-        var wQ: [Float]
-        var wK: [Float]
-        var wV: [Float]
-        var wO: [Float]
-        var norm2: [Float]
-        var wMLPGate: [Float]
-        var wMLPUp: [Float]
-        var wMLPDown: [Float]
-    }
-
     struct DecoderLayer {
         var norm1: [Float]
         var wGate: [Float]
@@ -86,7 +71,6 @@ public final class CharJointNetwork: @unchecked Sendable {
     let ctcBias: [Float]
     let embedding: [Float]
     let decoderLayers: [DecoderLayer]
-    let decoderAttention: [DecoderAttention]
     let decoderNorm: [Float]
     let wOut: [Float]
     let bOut: [Float]
@@ -147,14 +131,6 @@ public final class CharJointNetwork: @unchecked Sendable {
             i += 1
         }
         decoderLayers = decoder
-        var attention: [DecoderAttention] = []
-        for (b, after) in decoderShape.decoderAttentionAfter.enumerated() {
-            let p = "decoder.decoderAttention.\(b)."
-            attention.append(DecoderAttention(after: after, norm1: try t(p + "norm1"), wQ: try t(p + "wQ"), wK: try t(p + "wK"),
-                                              wV: try t(p + "wV"), wO: try t(p + "wO"), norm2: try t(p + "norm2"),
-                                              wMLPGate: try t(p + "wMLPGate"), wMLPUp: try t(p + "wMLPUp"), wMLPDown: try t(p + "wMLPDown")))
-        }
-        decoderAttention = attention
         decoderNorm = try t("decoder.decoderNorm")
         wOut = try t("decoder.wOut")
         bOut = try t("decoder.bOut")
@@ -373,125 +349,16 @@ public final class CharJointNetwork: @unchecked Sendable {
     struct DecoderState {
         var memory: [[Float]]
         var conv: [[Float]]
-        /// Per attention block, the rotated keys and the values of the last window − 1 steps, [steps, headDim].
-        var keys: [[Float]]
-        var values: [[Float]]
     }
 
     func initialState() -> DecoderState {
         let r = decoderShape.rnnDim
         return DecoderState(memory: decoderLayers.map { _ in [Float](repeating: 0.0, count: r) },
-                            conv: decoderLayers.map { _ in [Float](repeating: 0.0, count: (decoderShape.convWidth - 1) * r) },
-                            keys: decoderAttention.map { _ in [] }, values: decoderAttention.map { _ in [] })
-    }
-
-    /// One step of decoder attention block `b` at `position` for every hypothesis, updating x [N, d] and their caches.
-    func attend(block b: Int, _ x: inout [Float], states: inout [DecoderState], position: Int) {
-        let block = decoderAttention[b]
-        let n = states.count
-        let d = decoderShape.modelDim
-        let m = decoderShape.mlpDim
-        let heads = decoderShape.heads
-        let hd = block.wK.count / d
-        let half = hd / 2
-        let window = decoderShape.decoderAttentionWindow
-        var normed = [Float](repeating: 0.0, count: n * d)
-        var q = [Float](repeating: 0.0, count: n * heads * hd)
-        var k = [Float](repeating: 0.0, count: n * hd)
-        var v = [Float](repeating: 0.0, count: n * hd)
-        HawkNetwork.rmsNorm(x, block.norm1, &normed, frames: n, width: d)
-        HawkNetwork.gemm(normed, block.wQ, &q, m: n, n: heads * hd, k: d)
-        HawkNetwork.gemm(normed, block.wK, &k, m: n, n: hd, k: d)
-        HawkNetwork.gemm(normed, block.wV, &v, m: n, n: hd, k: d)
-        var cosines = [Float](repeating: 0.0, count: half)
-        var sines = [Float](repeating: 0.0, count: half)
-        var i = 0
-        while i < half {
-            let angle = HawkAttentionLayerWeights.rotaryAngle(position: position, pair: i, headDim: hd)
-            cosines[i] = cos(angle)
-            sines[i] = sin(angle)
-            i += 1
-        }
-        func rotate(_ buf: inout [Float], _ base: Int) {
-            var j = 0
-            while j < half {
-                let x1 = buf[base + j]
-                let x2 = buf[base + half + j]
-                buf[base + j] = x1 * cosines[j] - x2 * sines[j]
-                buf[base + half + j] = x1 * sines[j] + x2 * cosines[j]
-                j += 1
-            }
-        }
-        var attended = [Float](repeating: 0.0, count: n * heads * hd)
-        let scale = 1.0 / sqrtf(Float(hd))
-        var row = 0
-        while row < n {
-            var h = 0
-            while h < heads {
-                rotate(&q, (row * heads + h) * hd)
-                h += 1
-            }
-            rotate(&k, row * hd)
-            var keys = states[row].keys[b] + k[(row * hd)..<((row + 1) * hd)]
-            var values = states[row].values[b] + v[(row * hd)..<((row + 1) * hd)]
-            let steps = keys.count / hd
-            var weights = [Float](repeating: 0.0, count: steps)
-            h = 0
-            while h < heads {
-                let qb = (row * heads + h) * hd
-                var peak = -Float.greatestFiniteMagnitude
-                var s = 0
-                while s < steps {
-                    var dot: Float = 0.0
-                    var c = 0
-                    while c < hd {
-                        dot += q[qb + c] * keys[s * hd + c]
-                        c += 1
-                    }
-                    weights[s] = dot * scale
-                    peak = max(peak, weights[s])
-                    s += 1
-                }
-                var total: Float = 0.0
-                s = 0
-                while s < steps {
-                    weights[s] = expf(weights[s] - peak)
-                    total += weights[s]
-                    s += 1
-                }
-                s = 0
-                while s < steps {
-                    let w = weights[s] / total
-                    var c = 0
-                    while c < hd {
-                        attended[qb + c] += w * values[s * hd + c]
-                        c += 1
-                    }
-                    s += 1
-                }
-                h += 1
-            }
-            if window - 1 < steps {
-                keys.removeFirst((steps - (window - 1)) * hd)
-                values.removeFirst((steps - (window - 1)) * hd)
-            }
-            states[row].keys[b] = keys
-            states[row].values[b] = values
-            row += 1
-        }
-        HawkNetwork.gemm(attended, block.wO, &x, m: n, n: d, k: heads * hd, beta: 1.0)
-        var gate = [Float](repeating: 0.0, count: n * m)
-        var up = [Float](repeating: 0.0, count: n * m)
-        HawkNetwork.rmsNorm(x, block.norm2, &normed, frames: n, width: d)
-        HawkNetwork.gemm(normed, block.wMLPGate, &gate, m: n, n: m, k: d)
-        HawkNetwork.gemm(normed, block.wMLPUp, &up, m: n, n: m, k: d)
-        HawkNetwork.geluInPlace(&gate)
-        HawkNetwork.multiplyInPlace(&gate, up)
-        HawkNetwork.gemm(gate, block.wMLPDown, &x, m: n, n: d, k: m, beta: 1.0)
+                            conv: decoderLayers.map { _ in [Float](repeating: 0.0, count: (decoderShape.convWidth - 1) * r) })
     }
 
     /// One decoder step for `tokens.count` hypotheses → log-probabilities [N, V]. `keys`/`values` per layer [F, d].
-    func step(_ tokens: [Int], states: inout [DecoderState], keys: [[Float]], values: [[Float]], frames: Int, position: Int) -> [Float] {
+    func step(_ tokens: [Int], states: inout [DecoderState], keys: [[Float]], values: [[Float]], frames: Int) -> [Float] {
         let n = tokens.count
         let d = decoderShape.modelDim
         let r = decoderShape.rnnDim
@@ -587,13 +454,6 @@ public final class CharJointNetwork: @unchecked Sendable {
             HawkNetwork.geluInPlace(&gate)
             HawkNetwork.multiplyInPlace(&gate, up)
             HawkNetwork.gemm(gate, layer.wMLPDown, &x, m: n, n: d, k: m, beta: 1.0)
-            var b = 0
-            while b < decoderAttention.count {
-                if decoderAttention[b].after == l {
-                    attend(block: b, &x, states: &states, position: position)
-                }
-                b += 1
-            }
             // Attention to the adapter frames.
             HawkNetwork.rmsNorm(x, layer.listenNorm, &normed, frames: n, width: d)
             HawkNetwork.gemm(normed, layer.listenQ, &q, m: n, n: d, k: d)
@@ -744,7 +604,7 @@ public final class CharJointNetwork: @unchecked Sendable {
         while live.isEmpty != true {
             var states = live.map { $0.state }
             let inputs = live.map { $0.tokens.last ?? KanaTextVocabulary.bos }
-            let logProbs = step(inputs, states: &states, keys: keys, values: values, frames: width, position: length)
+            let logProbs = step(inputs, states: &states, keys: keys, values: values, frames: width)
             length += 1
             let outVocab = vocabulary.output.count
             var proposals: [Hypothesis] = []

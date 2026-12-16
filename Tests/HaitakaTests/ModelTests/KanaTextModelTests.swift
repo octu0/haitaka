@@ -107,8 +107,7 @@ final class KanaTextModelTests: XCTestCase {
         t = 0
         while t < previous.count {
             let row = MLXArray(Array(maskValues[(t * sourceUnit.count)..<((t + 1) * sourceUnit.count)]), [1, 1, 1, sourceUnit.count])
-            var cache = model.initialAttentionCache(1)
-            let logits = model.step(MLXArray([previous[t]]), states: &states, keysValues: kv, mask: row, attentionCache: &cache, position: t)
+            let logits = model.step(MLXArray([previous[t]]), states: &states, keysValues: kv, mask: row)
             worst = max(worst, abs(logits - full[0..., t, 0...]).max().item(Float.self))
             t += 1
         }
@@ -173,45 +172,11 @@ final class KanaTextModelTests: XCTestCase {
         let audioMask = MLXKanaTextModel.paddingMask([6], width: 9)
         let kv = model.listen.map { $0.keysValues(padded) }
         var states = model.initialStates(1)
-        var cache = model.initialAttentionCache(1)
         var worst: Float = 0.0
         var t = 0
         while t < previous.count {
             let logits = model.step(MLXArray([previous[t]]), states: &states, keysValues: [], mask: nil, audioKeysValues: kv,
-                                    audioMask: audioMask, attentionCache: &cache, position: t)
-            worst = max(worst, abs(logits - full[0..., t, 0...]).max().item(Float.self))
-            t += 1
-        }
-        XCTAssertLessThan(worst, 1e-4)
-    }
-
-    /// With decoder self-attention: stepping matches teacher forcing, including past the attention window.
-    func testDecoderAttentionStepMatchesTeacherForcedDecoding() {
-        var shape = smallShape()
-        shape.kanaInput = false
-        shape.audioDim = 7
-        shape.decoderAttentionAfter = [0, 1]
-        shape.decoderAttentionWindow = 3
-        let model = MLXKanaTextModel(shape: shape, inputVocabulary: 11, outputVocabulary: 13)
-        for l in model.listen {
-            l.wO = MLXRandom.normal(l.wO.shape) * 0.1
-        }
-        for a in model.decoderAttention {
-            a.wO = MLXRandom.normal(a.wO.shape) * 0.1
-            a.wMLPDown = MLXRandom.normal(a.wMLPDown.shape) * 0.1
-        }
-        let previous: [Int32] = [1, 5, 6, 7, 9, 4, 8]
-        let frames = MLXRandom.normal([1, 6, 7])
-        let mask = MLXKanaTextModel.paddingMask([6], width: 6)
-        let full = model.decode(MLXArray(previous, [1, previous.count]), memory: nil, mask: nil, audio: frames, audioMask: mask)
-        let kv = model.listen.map { $0.keysValues(frames) }
-        var states = model.initialStates(1)
-        var cache = model.initialAttentionCache(1)
-        var worst: Float = 0.0
-        var t = 0
-        while t < previous.count {
-            let logits = model.step(MLXArray([previous[t]]), states: &states, keysValues: [], mask: nil, audioKeysValues: kv,
-                                    audioMask: mask, attentionCache: &cache, position: t)
+                                    audioMask: audioMask)
             worst = max(worst, abs(logits - full[0..., t, 0...]).max().item(Float.self))
             t += 1
         }

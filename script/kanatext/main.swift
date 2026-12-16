@@ -15,7 +15,6 @@ setbuf(stdout, nil)
 //   kanatext charctc ...  characters from the acoustic model's frames by CTC (CharCTC.swift)
 //   kanatext charjoint ...  characters from the sound by joint CTC/attention, the decoder started from kanatext's
 //     (CharJoint.swift); charjoint-cpu decodes the eval sets on the CPU as transcribe does
-//   kanatext lm ...  pretrains that decoder (with self-attention) as a character language model on text (DecoderLM.swift)
 // Training reads consecutive lines of a stream as one sequence (up to `chunkKana` kana), so the recurrent state learns
 // to carry context across units. CER compares NFKC text without punctuation and spaces (`scoringForm`).
 
@@ -326,7 +325,7 @@ func printExamples(_ pairs: [Pair], _ outputs: [String], count: Int) {
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else {
-    fail("usage: kanatext prepare|train|eval|charctc|charjoint|charjoint-cpu|lm ...")
+    fail("usage: kanatext prepare|train|eval|charctc|charjoint|charjoint-cpu ...")
 }
 var options: [String: [String]] = [:]
 var positional: [String] = []
@@ -489,9 +488,6 @@ case "charjoint":
 
 case "charjoint-cpu":
     try runCharJointCPU(options: options)
-
-case "lm":
-    try runDecoderLM(options: options)
 
 default:
     fail("unknown command \(command)")

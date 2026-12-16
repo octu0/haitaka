@@ -497,7 +497,6 @@ func jointBeam(_ decoder: MLXKanaTextModel, lm: KanaNgramLM?, ctcLogProbs: [Floa
     }
     var ended = [[JointHypothesis]](repeating: [], count: b)
     var states = decoder.initialStates(b)
-    var attentionCache = decoder.initialAttentionCache(b)
     var rowOf = Array(0..<b)
     var tokens = [Int32](repeating: Int32(KanaTextVocabulary.bos), count: b)
     var length = 0
@@ -516,8 +515,7 @@ func jointBeam(_ decoder: MLXKanaTextModel, lm: KanaNgramLM?, ctcLogProbs: [Floa
         let rowIndex = MLXArray(rowOf.map { Int32($0) })
         let kv = baseKV.map { ($0.0[rowIndex], $0.1[rowIndex]) }
         let mask = MLXKanaTextModel.paddingMask(rowOf.map { audioCounts[$0] }, width: audio.dim(1))
-        let logits = decoder.step(MLXArray(tokens), states: &states, keysValues: [], mask: nil, audioKeysValues: kv, audioMask: mask,
-                                  attentionCache: &attentionCache, position: length)
+        let logits = decoder.step(MLXArray(tokens), states: &states, keysValues: [], mask: nil, audioKeysValues: kv, audioMask: mask)
         let logProbs = logSoftmax(logits, axis: -1)
         let top = argPartition(-logProbs, kth: JointBeamDefaults.candidates - 1, axis: -1)[0..., 0 ..< JointBeamDefaults.candidates]
         let topValues = takeAlong(logProbs, top, axis: -1)
@@ -525,9 +523,6 @@ func jointBeam(_ decoder: MLXKanaTextModel, lm: KanaNgramLM?, ctcLogProbs: [Floa
         eval(top, topValues, eosValues)
         for state in states {
             eval(state.h, state.conv)
-        }
-        for c in attentionCache {
-            eval(c.keys, c.values)
         }
         let topIds = top.asArray(Int32.self)
         let topScores = topValues.asArray(Float.self)
@@ -612,7 +607,6 @@ func jointBeam(_ decoder: MLXKanaTextModel, lm: KanaNgramLM?, ctcLogProbs: [Floa
         }
         let parents = MLXArray(nextParents)
         states = states.map { $0.taking(parents) }
-        attentionCache = attentionCache.map { ($0.keys[parents], $0.values[parents]) }
         rowOf = nextRows
         tokens = nextTokens
     }

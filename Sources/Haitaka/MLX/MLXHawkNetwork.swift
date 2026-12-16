@@ -457,7 +457,7 @@ public final class MLXHawkAttentionLayer: Module, @unchecked Sendable {
     let kvHeads: Int
     let window: Int
 
-    init(after: Int, modelDim: Int, mlpDim: Int, heads: Int, kvHeads: Int, window: Int, residualScale: Float, zeroOutput: Bool = false) {
+    init(after: Int, modelDim: Int, mlpDim: Int, heads: Int, kvHeads: Int, window: Int, residualScale: Float) {
         self.after = after
         self.heads = heads
         self.kvHeads = kvHeads
@@ -476,44 +476,7 @@ public final class MLXHawkAttentionLayer: Module, @unchecked Sendable {
         self.wMLPGate = uniform(modelDim, [modelDim, mlpDim])
         self.wMLPUp = uniform(modelDim, [modelDim, mlpDim])
         self.wMLPDown = uniform(mlpDim, [mlpDim, modelDim], scale: residualScale)
-        if zeroOutput {
-            // Starts as the identity, so a block added to trained layers leaves their output unchanged.
-            self.wO = MLXArray.zeros([heads * headDim, modelDim])
-            self.wMLPDown = MLXArray.zeros([mlpDim, modelDim])
-        }
         super.init()
-    }
-
-    /// One step of `callAsFunction` for x [B, modelDim] at `position`, with `cache` holding the rotated keys and the
-    /// values of the earlier steps (single key/value head), [B, steps, headDim]; the last `window - 1` are kept.
-    func step(_ x: MLXArray, cache: inout (keys: MLXArray, values: MLXArray), position: Int) -> MLXArray {
-        precondition(kvHeads == 1, "step needs a single key/value head")
-        let batch = x.shape[0]
-        let headDim = wK.shape[1]
-        let half = headDim / 2
-        var angles = [Float](repeating: 0.0, count: half)
-        var i = 0
-        while i < half {
-            angles[i] = HawkAttentionLayerWeights.rotaryAngle(position: position, pair: i, headDim: headDim)
-            i += 1
-        }
-        let theta = MLXArray(angles, [1, half])
-        let n = hawkRMSNorm(x, norm1)
-        let q = hawkRotary(matmul(n, wQ).reshaped([batch, heads, headDim]), cos: cos(theta), sin: sin(theta)) * (1.0 / sqrt(Float(headDim)))
-        let k = hawkRotary(matmul(n, wK), cos: cos(theta), sin: sin(theta))
-        let v = matmul(n, wV)
-        var keys = concatenated([cache.keys, k.expandedDimensions(axis: 1)], axis: 1)
-        var values = concatenated([cache.values, v.expandedDimensions(axis: 1)], axis: 1)
-        if window < keys.dim(1) {
-            keys = keys[0..., (keys.dim(1) - window)...]
-            values = values[0..., (values.dim(1) - window)...]
-        }
-        let weights = softmax(matmul(q, keys.transposed(0, 2, 1)), axis: -1)
-        let out = matmul(weights, values).reshaped([batch, heads * headDim])
-        cache = (keys[0..., max(0, keys.dim(1) - (window - 1))...], values[0..., max(0, values.dim(1) - (window - 1))...])
-        let mixed = x + matmul(out, wO)
-        let m = hawkRMSNorm(mixed, norm2)
-        return mixed + matmul(hawkGelu(matmul(m, wMLPGate)) * matmul(m, wMLPUp), wMLPDown)
     }
 
     /// x: [B, T, modelDim] → [B, T, modelDim].
