@@ -2,20 +2,28 @@ import Foundation
 import Haitaka
 import Network
 
-// Local web UI for reviewing training labels against recognizer outputs and editing the label errata.
-// Usage: HaitakaLabelUI [--candidates <tsv>] [--errata <tsv>] [--port N], then open http://<this machine>:<port>/
-// The candidates file is written by .tmp/labelclean/analyze.py; the errata file is a `LabelErrata`.
+// Local web UI for reviewing training labels against recognizer outputs, in two modes:
+//   /         by segment: candidates (analyze.py) against the label errata (`LabelErrata`)
+//   /phrases  by phrase: groups of forms of one word (phrases.py), each decided as a rewrite rule (phrase_rules.tsv)
+// Usage: HaitakaLabelUI [--candidates <tsv>] [--errata <tsv>] [--phrases <jsonl>] [--rules <tsv>] [--port N], then open
+// http://<this machine>:<port>/
 
 setbuf(stdout, nil)
 
 enum LabelUIDefaults {
     static let candidates = ".tmp/labelclean/candidates.tsv"
     static let errata = ".tmp/labelclean/errata.tsv"
+    static let phrases = ".tmp/labelclean/phrases.jsonl"
+    static let rules = ".tmp/labelclean/phrase_rules.tsv"
+    /// Segments flagged in the phrase review as wrong elsewhere in their label (path, label, note), for the segment review.
+    static let flagged = ".tmp/labelclean/flagged.tsv"
     static let port: UInt16 = 8765
 }
 
 var candidatesPath = LabelUIDefaults.candidates
 var errataPath = LabelUIDefaults.errata
+var phrasesPath = LabelUIDefaults.phrases
+var rulesPath = LabelUIDefaults.rules
 var port = LabelUIDefaults.port
 var argIdx = 1
 let args = CommandLine.arguments
@@ -29,6 +37,16 @@ while argIdx < args.count {
     case "--errata":
         if (argIdx + 1) < args.count {
             errataPath = args[argIdx + 1]
+            argIdx += 1
+        }
+    case "--phrases":
+        if (argIdx + 1) < args.count {
+            phrasesPath = args[argIdx + 1]
+            argIdx += 1
+        }
+    case "--rules":
+        if (argIdx + 1) < args.count {
+            rulesPath = args[argIdx + 1]
             argIdx += 1
         }
     case "--port":
@@ -127,6 +145,102 @@ final class ErrataStore: @unchecked Sendable {
     }
 }
 let store = ErrataStore(path: errataPath)
+
+/// The phrase groups (one JSON object per line), read again whenever the file changes, and the example segments they
+/// may play.
+final class PhraseSource: @unchecked Sendable {
+    let path: String
+    private var groups: [[String: Any]] = []
+    private var paths = Set<String>()
+    private var modified: Date? = nil
+    private let lock = NSLock()
+
+    init(path: String) {
+        self.path = path
+    }
+
+    var current: (groups: [[String: Any]], paths: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+        let stamp = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        if stamp != modified {
+            modified = stamp
+            groups = []
+            paths = []
+            let content = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+            for line in content.split(separator: "\n") {
+                guard let g = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else {
+                    continue
+                }
+                groups.append(g)
+                for v in g["variants"] as? [[String: Any]] ?? [] {
+                    for e in v["examples"] as? [[String: Any]] ?? [] {
+                        if let p = e["path"] as? String {
+                            paths.insert(p)
+                        }
+                    }
+                }
+            }
+        }
+        return (groups, paths)
+    }
+}
+let phrases = PhraseSource(path: phrasesPath)
+
+/// Rewrite rules by phrase group, one per line after the header: id, decision (fix: rewrite the other forms as `to`;
+/// keep: every form is right), to, from (forms joined by |), scope (streamers: only the streamers the other forms
+/// occur in, listed in users; all), users (joined by ,), note, custom (`to` when typed rather than chosen), keep (forms
+/// left as they are, joined by |; not in from). Read from disk
+/// on every access, as phrase_rules.tsv is also rewritten outside the UI.
+final class RuleStore: @unchecked Sendable {
+    static let header = "id\tdecision\tto\tfrom\tscope\tusers\tnote\tcustom\tkeep"
+    static let columns = ["id", "decision", "to", "from", "scope", "users", "note", "custom", "keep"]
+    let path: String
+    private let lock = NSLock()
+
+    init(path: String) {
+        self.path = path
+    }
+
+    private func read() -> [String: [String: String]] {
+        var rules: [String: [String: String]] = [:]
+        let content = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        for line in content.split(separator: "\n").dropFirst() {
+            let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            var rule: [String: String] = [:]
+            for (i, name) in Self.columns.enumerated() where i < f.count {
+                rule[name] = f[i]
+            }
+            if let id = rule["id"], id.isEmpty != true {
+                rules[id] = rule
+            }
+        }
+        return rules
+    }
+
+    var snapshot: [String: [String: String]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return read()
+    }
+
+    func set(_ id: String, _ rule: [String: String]?) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var rules = read()
+        rules[id] = rule
+        func clean(_ s: String) -> String {
+            return s.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
+        }
+        var out = Self.header + "\n"
+        for key in rules.keys.sorted() {
+            let r = rules[key] ?? [:]
+            out += Self.columns.map { clean(r[$0] ?? "") }.joined(separator: "\t") + "\n"
+        }
+        try out.write(toFile: path, atomically: true, encoding: .utf8)
+    }
+}
+let rules = RuleStore(path: rulesPath)
 print("candidates: \(source.current.rows.count) rows from \(candidatesPath) (read again when the file changes)")
 print("errata: \(store.snapshot.entries.count) entries in \(errataPath)")
 
@@ -191,6 +305,72 @@ func handle(method: String, target: String, body: Data, range: String?) -> Respo
         r.body = Data(LabelUIPage.html.utf8)
         return r
     }
+    if method == "GET" && route == "/phrases" {
+        var r = Response()
+        r.contentType = "text/html; charset=utf-8"
+        r.body = Data(PhraseUIPage.html.utf8)
+        return r
+    }
+    if method == "GET" && route == "/api/phrases" {
+        let decided = rules.snapshot
+        var groups: [[String: Any]] = []
+        for g in phrases.current.groups {
+            var item = g
+            if let id = g["id"] as? String, let rule = decided[id] {
+                var r: [String: Any] = rule
+                r["from"] = (rule["from"] ?? "").split(separator: "|").map(String.init)
+                r["users"] = (rule["users"] ?? "").split(separator: ",").map(String.init)
+                r["keep"] = (rule["keep"] ?? "").split(separator: "|").map(String.init)
+                item["rule"] = r
+            }
+            groups.append(item)
+        }
+        let flaggedPaths = ((try? String(contentsOfFile: LabelUIDefaults.flagged, encoding: .utf8)) ?? "").split(separator: "\n").dropFirst()
+            .map { String($0.split(separator: "\t", omittingEmptySubsequences: false).first ?? "") }
+        return json(["groups": groups, "phrasesPath": phrases.path, "rulesPath": rules.path, "flagged": flaggedPaths])
+    }
+    if method == "POST" && route == "/api/flag" {
+        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any], let p = obj["path"] as? String,
+              phrases.current.paths.contains(p) else {
+            var r = Response()
+            r.status = "400 Bad Request"
+            return r
+        }
+        func clean(_ s: String) -> String {
+            return s.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
+        }
+        var content = (try? String(contentsOfFile: LabelUIDefaults.flagged, encoding: .utf8)) ?? "path\tlabel\tnote\n"
+        if content.contains(p + "\t") != true {
+            content += [p, clean(obj["label"] as? String ?? ""), clean(obj["note"] as? String ?? "")].joined(separator: "\t") + "\n"
+            try? content.write(toFile: LabelUIDefaults.flagged, atomically: true, encoding: .utf8)
+        }
+        return json(["ok": true])
+    }
+    if method == "POST" && route == "/api/phrase-rule" {
+        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any], let id = obj["id"] as? String,
+              phrases.current.groups.contains(where: { ($0["id"] as? String) == id }) else {
+            var r = Response()
+            r.status = "400 Bad Request"
+            return r
+        }
+        let decision = obj["decision"] as? String ?? ""
+        var rule: [String: String]? = nil
+        if decision == "fix" || decision == "keep" {
+            rule = ["id": id, "decision": decision, "to": obj["to"] as? String ?? "",
+                    "from": (obj["from"] as? [String] ?? []).joined(separator: "|"), "scope": obj["scope"] as? String ?? "streamers",
+                    "users": (obj["users"] as? [String] ?? []).joined(separator: ","), "note": obj["note"] as? String ?? "",
+                    "custom": obj["custom"] as? String ?? "", "keep": (obj["keep"] as? [String] ?? []).joined(separator: "|")]
+        }
+        do {
+            try rules.set(id, rule)
+        } catch {
+            var r = Response()
+            r.status = "500 Internal Server Error"
+            r.body = Data("cannot write \(rules.path): \(error)".utf8)
+            return r
+        }
+        return json(["ok": true])
+    }
     let candidates = source.current
     if method == "GET" && route == "/api/items" {
         let errata = store.snapshot
@@ -207,8 +387,9 @@ func handle(method: String, target: String, body: Data, range: String?) -> Respo
         return json(["columns": candidates.columns, "items": items, "errataPath": store.path, "candidatesPath": source.path])
     }
     if method == "GET" && route == "/audio" {
-        // Only files listed in the candidates are served.
-        guard let p = query["path"], candidates.paths.contains(p), let data = FileManager.default.contents(atPath: p) else {
+        // Only files listed in the candidates or the phrase examples are served.
+        guard let p = query["path"], candidates.paths.contains(p) || phrases.current.paths.contains(p),
+              let data = FileManager.default.contents(atPath: p) else {
             var r = Response()
             r.status = "404 Not Found"
             return r

@@ -527,6 +527,7 @@ public struct KanjiConverter: Sendable {
         "寝惚け": "ねぼけ",
         "貴女": "あなた",
         "蛙": "かえる",
+        "一晩": "ひとばん",
     ]
 
     /// Overrides applied only when the tokenizer returns a specific reading: (surface, pronunciation-kana reading) -> reading.
@@ -561,6 +562,8 @@ public struct KanjiConverter: Sendable {
     /// Multi-morpheme phrases matched on concatenated surfaces and merged into one morpheme.
     /// Needed because the tokenizer splits words like 「お/母/さん」 and 「木曜/日」 and reads each piece as a standalone word.
     static let phraseOverrides: [String: String] = [
+        "一晩": "ひとばん",
+        "一晩中": "ひとばんじゅう",
         "お母さん": "おかあさん",
         "お父さん": "おとうさん",
         "お兄さん": "おにいさん",

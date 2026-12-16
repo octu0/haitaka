@@ -260,6 +260,9 @@ final class KanjiConverterTests: XCTestCase {
         let converter = KanjiConverter()
         // Morphological analyzer readings are adjusted to spoken forms.
         XCTAssertEqual(converter.convertToHiragana("私は皆と日本へ行く"), "わたしわみんなとにほんえいく")
+        XCTAssertEqual(converter.convertToHiragana("駅に一晩泊めてくれた"), "えきにひとばんとめてくれた")
+        XCTAssertEqual(converter.convertToHiragana("一晩中"), "ひとばんじゅー")
+        XCTAssertEqual(converter.convertToHiragana("一番いい"), "いちばんいー")
         XCTAssertEqual(converter.convertToHiragana("皆さん、明日と一昨日"), "みなさん、あしたとおととい")
         XCTAssertEqual(converter.convertToHiragana("そういうことだと言う"), "そーゆーことだとゆー")
         XCTAssertEqual(converter.convertToHiragana("言いました"), "いーました")

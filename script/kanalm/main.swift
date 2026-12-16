@@ -2,10 +2,13 @@ import Foundation
 import Haitaka
 
 // Writes the manifest transcripts as kana, one sentence per line, as input for the kana n-gram LM (train --kana-lm).
-// Usage: kanalm --english-dict <cmudict> [--exclude <eval manifest>]... <train manifest>... > kana_corpus.txt
+// Usage: kanalm --english-dict <cmudict> [--exclude <eval manifest>]... [--tokens] <train manifest>... > kana_corpus.txt
+// With --tokens, writes each transcript's morphemes instead: path, then surface and reading pairs, tab-separated
+// (`KanjiConverter.tokenize`, readings chosen in context), for collecting words by reading.
 var englishDictPath = ""
 var excludePaths: [String] = []
 var manifestPaths: [String] = []
+var tokensOnly = false
 var argIdx = 1
 let args = CommandLine.arguments
 while argIdx < args.count {
@@ -13,6 +16,8 @@ while argIdx < args.count {
     case "--english-dict":
         englishDictPath = args[argIdx + 1]
         argIdx += 1
+    case "--tokens":
+        tokensOnly = true
     case "--exclude":
         excludePaths.append(args[argIdx + 1])
         argIdx += 1
@@ -52,6 +57,12 @@ for p in manifestPaths {
     for row in paths(in: p) {
         if excluded.contains(row.path) {
             skipped += 1
+            continue
+        }
+        if tokensOnly {
+            let fields = converter.tokenize(row.text).flatMap { [$0.surface, $0.reading] }
+            print(([row.path] + fields).map { $0.replacingOccurrences(of: "\t", with: " ") }.joined(separator: "\t"))
+            written += 1
             continue
         }
         let kana = converter.convertToHiragana(row.text)

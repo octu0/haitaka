@@ -34,7 +34,7 @@ select { font: inherit; }
 </head>
 <body>
 <header>
-  <h1>ラベルの正誤表</h1>
+  <h1>ラベルの正誤表 <small style="font-weight:normal;font-size:13px"><a href="/phrases" style="color:var(--fix)">語ごとの見直しへ</a></small></h1>
   <div class="bar">
     <label>表示 <select id="filter">
       <option value="todo">未判定</option><option value="all">すべて</option>
