@@ -211,3 +211,53 @@ func runCharCTC(options: [String: [String]], positional: [String]) throws {
         ep += 1
     }
 }
+
+/// kanatext kana-dump --acoustic <weights.safetensors> --out <tsv> <manifest.jsonl>
+/// Writes the acoustic model's greedy CTC kana for every utterance (path, kana), batched on the GPU; for checking the
+/// training labels' readings against what the model hears.
+func runKanaDump(options: [String: [String]], positional: [String]) throws {
+    guard let acousticPath = options["--acoustic"]?.first, let outPath = options["--out"]?.first, positional.count == 1 else {
+        fail("usage: kanatext kana-dump --acoustic <weights> --out <tsv> <manifest.jsonl>")
+    }
+    Device.setDefault(device: .gpu)
+    MemoryWatch.limitMLX(cache: SpeechDefaults.cacheLimitBytes)
+    let weights = try HawkWeights.load(from: URL(fileURLWithPath: acousticPath))
+    guard let kanaVocabulary = weights.vocabulary else {
+        fail("kanatext kana-dump: the weights carry no kana vocabulary")
+    }
+    let acoustic = MLXHawkNetwork(weights: weights)
+    eval(acoustic)
+    let samples = readSpeechSamples(positional[0])
+    let batches = speechBatches(samples)
+    var lines: [String] = []
+    let start = CFAbsoluteTimeGetCurrent()
+    for (b, batch) in batches.enumerated() {
+        let (features, counts) = speechPadded(speechFeatures(samples, batch, augmenter: nil))
+        let logits = acoustic(features, frameCounts: MLXArray(counts.map { Int32($0) }))
+        let best = argMax(logits, axis: -1)
+        eval(best)
+        let width = logits.dim(1)
+        let ids = best.asArray(Int32.self)
+        var r = 0
+        while r < batch.count {
+            var text = ""
+            var previous: Int32 = -1
+            var t = 0
+            while t < counts[r] {
+                let id = ids[r * width + t]
+                if id != previous && id != Int32(TextVocabulary.padId) {
+                    text.append(kanaVocabulary.char(for: Int(id)))
+                }
+                previous = id
+                t += 1
+            }
+            lines.append(samples[batch[r]].path + "\t" + text)
+            r += 1
+        }
+        if (b + 1) % 200 == 0 {
+            print(String(format: "  %d / %d batches (%.0f s)", b + 1, batches.count, CFAbsoluteTimeGetCurrent() - start))
+        }
+    }
+    try (lines.joined(separator: "\n") + "\n").write(toFile: outPath, atomically: true, encoding: .utf8)
+    print(String(format: "%d utterances -> %@ (%.0f s)", lines.count, outPath, CFAbsoluteTimeGetCurrent() - start))
+}

@@ -4,7 +4,10 @@ import Network
 
 // Local web UI for reviewing training labels against recognizer outputs, in two modes:
 //   /         by segment: candidates (analyze.py) against the label errata (`LabelErrata`)
-//   /phrases  by phrase: groups of forms of one word (phrases.py), each decided as a rewrite rule (phrase_rules.tsv)
+//   /phrases  by phrase: groups of forms of one word (phrases.py), each decided as a rewrite rule (phrase_rules.tsv);
+//             /phrases?src=ateji: glossary terms written as other words (ateji.py), decided the same way
+//   /readings by reading: words whose training reading the acoustic model hears otherwise (reading_check.py), each
+//             decided as a reading for KanjiConverter (reading_rules.tsv)
 // Usage: HaitakaLabelUI [--candidates <tsv>] [--errata <tsv>] [--phrases <jsonl>] [--rules <tsv>] [--port N], then open
 // http://<this machine>:<port>/
 
@@ -14,7 +17,10 @@ enum LabelUIDefaults {
     static let candidates = ".tmp/labelclean/candidates.tsv"
     static let errata = ".tmp/labelclean/errata.tsv"
     static let phrases = ".tmp/labelclean/phrases.jsonl"
+    static let ateji = ".tmp/labelclean/ateji.jsonl"
     static let rules = ".tmp/labelclean/phrase_rules.tsv"
+    static let readings = ".tmp/labelclean/reading_check/candidates.jsonl"
+    static let readingRules = ".tmp/labelclean/reading_rules.tsv"
     /// Segments flagged in the phrase review as wrong elsewhere in their label (path, label, note), for the segment review.
     static let flagged = ".tmp/labelclean/flagged.tsv"
     static let port: UInt16 = 8765
@@ -24,6 +30,8 @@ var candidatesPath = LabelUIDefaults.candidates
 var errataPath = LabelUIDefaults.errata
 var phrasesPath = LabelUIDefaults.phrases
 var rulesPath = LabelUIDefaults.rules
+var readingsPath = LabelUIDefaults.readings
+var readingRulesPath = LabelUIDefaults.readingRules
 var port = LabelUIDefaults.port
 var argIdx = 1
 let args = CommandLine.arguments
@@ -159,6 +167,23 @@ final class PhraseSource: @unchecked Sendable {
         self.path = path
     }
 
+    /// Every "path" value anywhere in the object (the example segments the page may play).
+    static func collectPaths(_ value: Any, into paths: inout Set<String>) {
+        if let d = value as? [String: Any] {
+            for (k, v) in d {
+                if k == "path", let p = v as? String {
+                    paths.insert(p)
+                }
+                collectPaths(v, into: &paths)
+            }
+        }
+        if let a = value as? [Any] {
+            for v in a {
+                collectPaths(v, into: &paths)
+            }
+        }
+    }
+
     var current: (groups: [[String: Any]], paths: Set<String>) {
         lock.lock()
         defer { lock.unlock() }
@@ -173,19 +198,22 @@ final class PhraseSource: @unchecked Sendable {
                     continue
                 }
                 groups.append(g)
-                for v in g["variants"] as? [[String: Any]] ?? [] {
-                    for e in v["examples"] as? [[String: Any]] ?? [] {
-                        if let p = e["path"] as? String {
-                            paths.insert(p)
-                        }
-                    }
-                }
+                Self.collectPaths(g, into: &paths)
             }
         }
         return (groups, paths)
     }
 }
 let phrases = PhraseSource(path: phrasesPath)
+let ateji = PhraseSource(path: LabelUIDefaults.ateji)
+/// The phrase groups of a page: the glossary terms written otherwise (src=ateji) or the forms of one word.
+func phraseSource(_ query: [String: String]) -> PhraseSource {
+    if query["src"] == "ateji" {
+        return ateji
+    }
+    return phrases
+}
+let readings = PhraseSource(path: readingsPath)
 
 /// Rewrite rules by phrase group, one per line after the header: id, decision (fix: rewrite the other forms as `to`;
 /// keep: every form is right), to, from (forms joined by |), scope (streamers: only the streamers the other forms
@@ -193,13 +221,17 @@ let phrases = PhraseSource(path: phrasesPath)
 /// left as they are, joined by |; not in from). Read from disk
 /// on every access, as phrase_rules.tsv is also rewritten outside the UI.
 final class RuleStore: @unchecked Sendable {
-    static let header = "id\tdecision\tto\tfrom\tscope\tusers\tnote\tcustom\tkeep"
-    static let columns = ["id", "decision", "to", "from", "scope", "users", "note", "custom", "keep"]
+    static let phraseColumns = ["id", "decision", "to", "from", "scope", "users", "note", "custom", "keep"]
+    /// Reading rules: id (word/reading), decision (heard: read as `to`, the kana heard; custom: read as `to`, typed;
+    /// keep: the reading is right; context: it depends on the context, left alone), the word, its current reading, to, note.
+    static let readingColumns = ["id", "decision", "word", "reading", "to", "note"]
     let path: String
+    let columns: [String]
     private let lock = NSLock()
 
-    init(path: String) {
+    init(path: String, columns: [String]) {
         self.path = path
+        self.columns = columns
     }
 
     private func read() -> [String: [String: String]] {
@@ -208,7 +240,7 @@ final class RuleStore: @unchecked Sendable {
         for line in content.split(separator: "\n").dropFirst() {
             let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
             var rule: [String: String] = [:]
-            for (i, name) in Self.columns.enumerated() where i < f.count {
+            for (i, name) in columns.enumerated() where i < f.count {
                 rule[name] = f[i]
             }
             if let id = rule["id"], id.isEmpty != true {
@@ -232,15 +264,16 @@ final class RuleStore: @unchecked Sendable {
         func clean(_ s: String) -> String {
             return s.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
         }
-        var out = Self.header + "\n"
+        var out = columns.joined(separator: "\t") + "\n"
         for key in rules.keys.sorted() {
             let r = rules[key] ?? [:]
-            out += Self.columns.map { clean(r[$0] ?? "") }.joined(separator: "\t") + "\n"
+            out += columns.map { clean(r[$0] ?? "") }.joined(separator: "\t") + "\n"
         }
         try out.write(toFile: path, atomically: true, encoding: .utf8)
     }
 }
-let rules = RuleStore(path: rulesPath)
+let rules = RuleStore(path: rulesPath, columns: RuleStore.phraseColumns)
+let readingRules = RuleStore(path: readingRulesPath, columns: RuleStore.readingColumns)
 print("candidates: \(source.current.rows.count) rows from \(candidatesPath) (read again when the file changes)")
 print("errata: \(store.snapshot.entries.count) entries in \(errataPath)")
 
@@ -311,10 +344,52 @@ func handle(method: String, target: String, body: Data, range: String?) -> Respo
         r.body = Data(PhraseUIPage.html.utf8)
         return r
     }
+    if method == "GET" && route == "/readings" {
+        var r = Response()
+        r.contentType = "text/html; charset=utf-8"
+        r.body = Data(ReadingUIPage.html.utf8)
+        return r
+    }
+    if method == "GET" && route == "/api/readings" {
+        let decided = readingRules.snapshot
+        var items: [[String: Any]] = []
+        for g in readings.current.groups {
+            var item = g
+            if let id = g["id"] as? String, let rule = decided[id] {
+                item["rule"] = rule
+            }
+            items.append(item)
+        }
+        return json(["items": items, "readingsPath": readings.path, "rulesPath": readingRules.path])
+    }
+    if method == "POST" && route == "/api/reading-rule" {
+        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any], let id = obj["id"] as? String,
+              let item = readings.current.groups.first(where: { ($0["id"] as? String) == id }) else {
+            var r = Response()
+            r.status = "400 Bad Request"
+            return r
+        }
+        let decision = obj["decision"] as? String ?? ""
+        var rule: [String: String]? = nil
+        if ["heard", "custom", "keep", "context"].contains(decision) {
+            rule = ["id": id, "decision": decision, "word": item["word"] as? String ?? "", "reading": item["reading"] as? String ?? "",
+                    "to": obj["to"] as? String ?? "", "note": obj["note"] as? String ?? ""]
+        }
+        do {
+            try readingRules.set(id, rule)
+        } catch {
+            var r = Response()
+            r.status = "500 Internal Server Error"
+            r.body = Data("cannot write \(readingRules.path): \(error)".utf8)
+            return r
+        }
+        return json(["ok": true])
+    }
     if method == "GET" && route == "/api/phrases" {
         let decided = rules.snapshot
         var groups: [[String: Any]] = []
-        for g in phrases.current.groups {
+        let source = phraseSource(query)
+        for g in source.current.groups {
             var item = g
             if let id = g["id"] as? String, let rule = decided[id] {
                 var r: [String: Any] = rule
@@ -327,11 +402,11 @@ func handle(method: String, target: String, body: Data, range: String?) -> Respo
         }
         let flaggedPaths = ((try? String(contentsOfFile: LabelUIDefaults.flagged, encoding: .utf8)) ?? "").split(separator: "\n").dropFirst()
             .map { String($0.split(separator: "\t", omittingEmptySubsequences: false).first ?? "") }
-        return json(["groups": groups, "phrasesPath": phrases.path, "rulesPath": rules.path, "flagged": flaggedPaths])
+        return json(["groups": groups, "phrasesPath": source.path, "rulesPath": rules.path, "flagged": flaggedPaths])
     }
     if method == "POST" && route == "/api/flag" {
         guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any], let p = obj["path"] as? String,
-              phrases.current.paths.contains(p) else {
+              phrases.current.paths.contains(p) || ateji.current.paths.contains(p) else {
             var r = Response()
             r.status = "400 Bad Request"
             return r
@@ -348,7 +423,7 @@ func handle(method: String, target: String, body: Data, range: String?) -> Respo
     }
     if method == "POST" && route == "/api/phrase-rule" {
         guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any], let id = obj["id"] as? String,
-              phrases.current.groups.contains(where: { ($0["id"] as? String) == id }) else {
+              (phrases.current.groups + ateji.current.groups).contains(where: { ($0["id"] as? String) == id }) else {
             var r = Response()
             r.status = "400 Bad Request"
             return r
@@ -388,7 +463,8 @@ func handle(method: String, target: String, body: Data, range: String?) -> Respo
     }
     if method == "GET" && route == "/audio" {
         // Only files listed in the candidates or the phrase examples are served.
-        guard let p = query["path"], candidates.paths.contains(p) || phrases.current.paths.contains(p),
+        guard let p = query["path"], candidates.paths.contains(p) || phrases.current.paths.contains(p) || ateji.current.paths.contains(p)
+              || readings.current.paths.contains(p),
               let data = FileManager.default.contents(atPath: p) else {
             var r = Response()
             r.status = "404 Not Found"

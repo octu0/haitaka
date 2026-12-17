@@ -390,7 +390,14 @@ public struct KanjiConverter: Sendable {
         // Normalize stretch marks (〜 etc.), remove unspoken laugh annotations, spell out 「痛ーい」-style stretches and
         // number notation (3,000 / 8.5 / 50%).
         let cleanText = stretchedOkurigana(Self.removeLaughAnnotations(Self.normalizeProlongedMarks(Self.spellOutNumberNotation(text))))
+        return Self.applyReadingOverrides(rawTokens(cleanText))
+    }
 
+    /// Morphemes of cleaned text with their tokenizer readings in pronunciation kana, before `applyReadingOverrides`.
+    func rawTokens(_ cleanText: String) -> [Token] {
+        if cleanText.isEmpty {
+            return []
+        }
         let loc = Locale(identifier: "ja_JP") as CFLocale
         let nsText = cleanText as NSString
         let tokenizer = CFStringTokenizerCreate(
@@ -415,12 +422,21 @@ public struct KanjiConverter: Sendable {
             rawSpans.append(RawTokenSpan(surface: surface, range: range, latinAttr: attr))
         }
 
-        // Join hyphenated English words split by the tokenizer ("Wi" + "-" + "Fi" -> "Wi-Fi").
+        // Join hyphenated English words split by the tokenizer ("Wi" + "-" + "Fi" -> "Wi-Fi"), and a number the
+        // tokenizer split ("1" + "1月" -> "11月").
         var mergedSpans: [RawTokenSpan] = []
         var spanIdx = 0
         while spanIdx < rawSpans.count {
             var currentSpan = rawSpans[spanIdx]
             spanIdx += 1
+            while spanIdx < rawSpans.count, Self.digitValues(currentSpan.surface) != nil,
+                  let next = rawSpans[spanIdx].surface.first, Self.digitValues(String(next)) != nil,
+                  currentSpan.range.location + currentSpan.range.length == rawSpans[spanIdx].range.location {
+                currentSpan = RawTokenSpan(surface: currentSpan.surface + rawSpans[spanIdx].surface,
+                                           range: CFRangeMake(currentSpan.range.location, currentSpan.range.length + rawSpans[spanIdx].range.length),
+                                           latinAttr: nil)
+                spanIdx += 1
+            }
 
             // Join when a hyphen and then a Latin token follow with no whitespace in between.
             while spanIdx + 1 < rawSpans.count {
@@ -466,6 +482,12 @@ public struct KanjiConverter: Sendable {
             consumedEnd = span.range.location + span.range.length
             let surface = span.surface
 
+            // Lists of numbers (1,2,3 / 2.3.4) that are not a thousands grouping or a decimal: each number, with a pause.
+            if let listReading = Self.numberListReading(surface) {
+                tokens.append(Token(surface: surface, reading: listReading))
+                continue
+            }
+
             // Punctuation tokens read as themselves; the tokenizer's Latin transcription would drop them.
             let marks = kanaOnly(surface)
             if marks.isEmpty != true && marks.allSatisfy({ Self.punctuation.contains($0) }) {
@@ -476,6 +498,15 @@ public struct KanjiConverter: Sendable {
             // Numbers get a place-value kana reading generated directly.
             if let numReading = Self.numberReading(surface) {
                 tokens.append(Token(surface: surface, reading: Self.pronunciation(surface: surface, reading: numReading)))
+                continue
+            }
+
+            // Digits joined to other characters (1番, 11月, 1人1人) are read apart: the tokenizer gives some a Chinese
+            // transcription (1番 1fān), and the number + counter rules work on the two tokens.
+            if let split = surface.firstIndex(where: { Self.digitValues(String($0)) == nil }), split != surface.startIndex,
+               let numReading = Self.numberReading(String(surface[..<split])) {
+                tokens.append(Token(surface: String(surface[..<split]), reading: Self.pronunciation(surface: String(surface[..<split]), reading: numReading)))
+                tokens.append(contentsOf: rawTokens(String(surface[split...])))
                 continue
             }
 
@@ -493,12 +524,7 @@ public struct KanjiConverter: Sendable {
             }
             switch latinAttr {
             case .some(let latin):
-                // Decompose (NFD) so macrons become the combining U+0304, then replace it with 「ー」 before CFStringTransform.
-                let decomposed = (latin as String).decomposedStringWithCanonicalMapping
-                let withProlongedMark = decomposed.replacingOccurrences(of: "\u{0304}", with: "ー")
-                let ms = NSMutableString(string: withProlongedMark)
-                CFStringTransform(ms as CFMutableString, nil, kCFStringTransformLatinHiragana, false)
-                reading = normalizeKana(ms as String)
+                reading = hiragana(latin: latin as String)
             case .none:
                 reading = normalizeKana(surface)
             }
@@ -507,7 +533,36 @@ public struct KanjiConverter: Sendable {
         }
 
         appendPunctuation(from: consumedEnd, to: nsText.length)
-        return Self.applyReadingOverrides(tokens)
+        return tokens
+    }
+
+    /// Hiragana from the tokenizer's Latin transcription.
+    func hiragana(latin: String) -> String {
+        // Decompose (NFD) so macrons become the combining U+0304, then replace it with 「ー」 before CFStringTransform.
+        let decomposed = latin.decomposedStringWithCanonicalMapping
+        let withProlongedMark = decomposed.replacingOccurrences(of: "\u{0304}", with: "ー")
+        let ms = NSMutableString(string: withProlongedMark)
+        CFStringTransform(ms as CFMutableString, nil, kCFStringTransformLatinHiragana, false)
+        return normalizeKana(ms as String)
+    }
+
+    /// Kana reading of a list of numbers joined by commas or periods (1,2,3 -> いち、に、さん), or nil when the surface
+    /// is not one. Thousands groupings and decimals are spelled out before tokenizing (`spellOutNumberNotation`).
+    static func numberListReading(_ surface: String) -> String? {
+        if surface.contains(",") != true && surface.contains(".") != true {
+            return nil
+        }
+        var parts: [String] = []
+        for piece in surface.split(separator: Character(","), omittingEmptySubsequences: false).flatMap({ $0.split(separator: ".", omittingEmptySubsequences: false) }) {
+            guard let reading = numberReading(String(piece)) else {
+                return nil
+            }
+            parts.append(pronunciation(surface: String(piece), reading: reading))
+        }
+        if parts.count < 2 {
+            return nil
+        }
+        return parts.joined(separator: "、")
     }
 
     /// Single-morpheme surfaces whose tokenizer reading is replaced by the spoken reading. Values are orthographic readings passed through `pronunciation`.
@@ -515,7 +570,7 @@ public struct KanjiConverter: Sendable {
         "私": "わたし",
         "日本": "にほん",
         "明日": "あした",
-        "皆": "みんな",
+        "皆": "みな",
         "言う": "ゆー",
         "いう": "ゆー",
         "良い": "いい",
@@ -535,13 +590,31 @@ public struct KanjiConverter: Sendable {
     static let readingSpecificOverrides: [String: [String: String]] = [
         "下": ["もと": "した"],
         "米": ["べー": "こめ"],
+        "今日": ["こんにち": "きょう"],
+        "今": ["こん": "いま"],
+        "様": ["よう": "さま"],
+        "転生": ["てんしょう": "てんせい"],
+        "何分": ["なにぶん": "なんぷん"],
+        "何時": ["なんどき": "なんじ"],
+        "来る": ["きたる": "くる"],
+        "埋もれる": ["うずもれる": "うもれる"],
+        "埋もれ": ["うずもれ": "うもれ"],
+        "危": ["あやう": "あぶ"],
+        "割る": ["われる": "わる"],
     ]
+
+    /// Readings reviewed by ear: surface -> (the tokenizer's reading, as pronunciation kana -> the spoken reading),
+    /// kept by .claude/skills/label-errata/scripts/apply_readings.py from the reading review. The tokenizer misreads
+    /// these words (今 こん for いま, 描い えがい for かい); only the listed reading is replaced, so a word read right in
+    /// other contexts stays as it is. Used as given (not passed through `pronunciation`).
+    static let reviewedReadings: [String: [String: String]] = [:]
 
     /// Words whose reading changes only before a particle (他の -> ほかの, 数は -> かずは).
     static let beforeParticleOverrides: [String: String] = [
         "他": "ほか",
         "数": "かず",
     ]
+    static let demonstratives: Set<String> = ["これ", "それ", "あれ", "どれ", "ここ", "そこ", "あそこ", "こっち", "そっち", "あっち"]
     static let particles: Set<String> = ["の", "は", "が", "を", "も", "に", "へ", "と", "で", "から", "まで", "より"]
 
     /// Suffixes that undergo rendaku (sequential voicing) after a noun (ビル作り -> づくり, 多摩川 -> がわ).
@@ -556,7 +629,7 @@ public struct KanjiConverter: Sendable {
     /// so these are registered only in the stage-2 dictionary, mapping any reading the acoustic model emits back to the same surface.
     public static let readingVariants: [String: [String]] = [
         "私": ["あたし", "わたくし"],
-        "皆": ["みな"],
+        "皆": ["みんな"],
     ]
 
     /// Multi-morpheme phrases matched on concatenated surfaces and merged into one morpheme.
@@ -564,6 +637,10 @@ public struct KanjiConverter: Sendable {
     static let phraseOverrides: [String: String] = [
         "一晩": "ひとばん",
         "一晩中": "ひとばんじゅう",
+        "三日月": "みかづき",
+        "おはよ": "おはよ",
+        "お父様": "おとうさま",
+        "お母様": "おかあさま",
         "お母さん": "おかあさん",
         "お父さん": "おとうさん",
         "お兄さん": "おにいさん",
@@ -616,6 +693,10 @@ public struct KanjiConverter: Sendable {
                9: "ここのつ", 10: "とお"],
     ]
 
+    /// Counters whose irregular reading of the last digit carries over to numbers above ten (24人 にじゅうよにん; but 21人 is
+    /// にじゅういちにん). Not 時: 17時, 19時 and 24時 are mostly said じゅうななじ, じゅうきゅうじ, にじゅうよんじ.
+    static let lastDigitCounters: [String: Set<Int>] = ["人": [4]]
+
     static let kanjiNumeralValues: [String: Int] = [
         "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
         "十四": 14, "二十": 20, "二十四": 24,
@@ -638,6 +719,13 @@ public struct KanjiConverter: Sendable {
 
     /// Irregular reading of a numeral + counter pair, or nil. Tokens the tokenizer merged (e.g. 「1人」 read れん) are split by `splitNumeralCounter` first.
     static func numeralCounterReading(numeral: String, numeralReading: String, counter: String) -> String? {
+        // A span of days (3日間 みっかかん, 30日間 さんじゅうにちかん): the tokenizer reads 日間 alone as かかん.
+        if counter == "日間" {
+            if let days = numeralCounterReading(numeral: numeral, numeralReading: numeralReading, counter: "日") {
+                return days + "かん"
+            }
+            return nil
+        }
         guard let table = numeralCounterReadings[counter], let value = numeralValue(numeral) else {
             return nil
         }
@@ -646,6 +734,15 @@ public struct KanjiConverter: Sendable {
         }
         if counter == "日" {
             return numeralReading + "にち"
+        }
+        // Numbers above ten ending in a digit with an irregular counter reading (14時 じゅうよじ, 34人 さんじゅうよにん).
+        if 10 < value, let tail = lastDigitCounters[counter], tail.contains(value % 10), let reading = table[value % 10],
+           let head = numberReading(String(value - value % 10)) {
+            return head + reading
+        }
+        // Months: the tokenizer reads 月 after some numbers as つき (2月 につき, 10月 じゅっつき).
+        if counter == "月" && 1 <= value && value <= 12 {
+            return numeralReading + "がつ"
         }
         return nil
     }
@@ -832,6 +929,10 @@ public struct KanjiConverter: Sendable {
             if let reading = readingSpecificOverrides[token.surface]?[token.reading] {
                 token = Token(surface: token.surface, reading: pronunciation(surface: token.surface, reading: reading))
             }
+            // Readings reviewed against what the acoustic model hears (`reviewedReadings`), already pronunciation kana.
+            if let reading = reviewedReadings[token.surface]?[token.reading] {
+                token = Token(surface: token.surface, reading: reading)
+            }
             if let reading = beforeParticleOverrides[token.surface], i + 1 < tokens.count, particles.contains(tokens[i + 1].surface) {
                 token = Token(surface: token.surface, reading: pronunciation(surface: token.surface, reading: reading))
             }
@@ -880,9 +981,23 @@ public struct KanjiConverter: Sendable {
                startsWithKanjiOrKatakana(prev.surface) && isNumeralSurface(prev.surface) != true {
                 token = Token(surface: token.surface, reading: "じん")
             }
-            // 7. 何 is なに before particles and verbs (何が, 何を, 何か, 何して); it stays なん before counters and in 「何で」.
+            // 行っ is いっ (行く) unless it follows を (実験を行った おこなった); the tokenizer often picks おこなっ.
+            if token.surface == "行っ" && token.reading == "おこなっ", let prev = result.last, prev.surface != "を" {
+                token = Token(surface: token.surface, reading: "いっ")
+            }
+            // The particle は stretched (それはー, 人はー) is わー after a noun or a demonstrative; elsewhere (あはー) it is the
+            // interjection はー.
+            if token.surface == "はー" || token.surface == "はぁ", let prev = result.last,
+               endsWithKanjiOrKatakana(prev.surface) || demonstratives.contains(prev.surface) {
+                token = Token(surface: token.surface, reading: "わー")
+            }
+            // 7. 位 is い (rank) after a number or 何 (3位, 何位); くらい elsewhere (1時間位).
+            if token.surface == "位" && token.reading == "くらい", let prev = result.last, isNumeralSurface(prev.surface) {
+                token = Token(surface: token.surface, reading: "い")
+            }
+            // 8. 何 is なに before particles and verbs (何が, 何を, 何か, 何して); it stays なん before counters and in 「何で」.
             if token.surface == "何" && i + 1 < tokens.count, let next = tokens[i + 1].surface.first {
-                if "がをもよしやか".contains(next) {
+                if "がをもよしやかそ".contains(next) {
                     token = Token(surface: token.surface, reading: "なに")
                 }
             }
@@ -1028,6 +1143,12 @@ public struct KanjiConverter: Sendable {
                 lastWasPunctuation = true
                 lastWasLong = false
             } else {
+                var c = c
+                // A small vowel after the same vowel is a stretch (なぁ なー, すごぉい すごーい); after another vowel it
+                // makes a mora (ふぁ, てぃ) and stays.
+                if "ぁぃぅぇぉ".contains(c), let last = result.last, let v = vowel(of: last), let small = vowel(of: c), v == small {
+                    c = "ー"
+                }
                 if c != "ー" || lastWasLong != true {
                     result.append(c)
                 }

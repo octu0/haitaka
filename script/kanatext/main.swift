@@ -325,7 +325,7 @@ func printExamples(_ pairs: [Pair], _ outputs: [String], count: Int) {
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else {
-    fail("usage: kanatext prepare|train|eval|charctc|charjoint|charjoint-cpu ...")
+    fail("usage: kanatext prepare|train|eval|charctc|charjoint|charjoint-cpu|kana-dump ...")
 }
 var options: [String: [String]] = [:]
 var positional: [String] = []
@@ -488,6 +488,9 @@ case "charjoint":
 
 case "charjoint-cpu":
     try runCharJointCPU(options: options)
+
+case "kana-dump":
+    try runKanaDump(options: options, positional: positional)
 
 default:
     fail("unknown command \(command)")

@@ -256,10 +256,41 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(hyphenAcronym.first?.reading, "えっくすわいぜっと")
     }
 
+    func testTokenizerReadingFixes() {
+        let converter = KanjiConverter()
+        // Digits joined to kanji are read apart instead of as Chinese (ふぁーん).
+        XCTAssertEqual(converter.convertToHiragana("1番好き"), "いちばんずき")
+        // Lists of numbers keep the numbers.
+        XCTAssertEqual(converter.convertToHiragana("1,2,3"), "いち、に、さん")
+        // 今日 alone, 三日月, 位 after a number.
+        XCTAssertEqual(converter.convertToHiragana("私、今日、オール"), "わたし、きょー、おーる")
+        XCTAssertEqual(converter.convertToHiragana("三日月"), "みかずき")
+        XCTAssertEqual(converter.convertToHiragana("3位"), "さんい")
+        XCTAssertEqual(converter.convertToHiragana("何位まで"), "なんいまで")
+        XCTAssertEqual(converter.convertToHiragana("1時間位"), "いちじかんくらい")
+        // Months after any number.
+        XCTAssertEqual(converter.convertToHiragana("2月"), "にがつ")
+        XCTAssertEqual(converter.convertToHiragana("10月と11月と12月"), "じゅーがつとじゅーいちがつとじゅーにがつ")
+        XCTAssertEqual(converter.convertToHiragana("4月"), "しがつ")
+        XCTAssertEqual(converter.convertToHiragana("いつのって、11月。"), "いつのって、じゅーいちがつ。")
+        XCTAssertEqual(converter.convertToHiragana("この3日間"), "このみっかかん")
+        XCTAssertEqual(converter.convertToHiragana("34人目"), "さんじゅーよにんめ")
+        XCTAssertEqual(converter.convertToHiragana("21人"), "にじゅーいちにん")
+        // Readings the tokenizer picks against speech.
+        XCTAssertEqual(converter.convertToHiragana("おはよ、何それ"), "おはよ、なにそれ")
+        XCTAssertEqual(converter.convertToHiragana("お疲れ様"), "おつかれさま")
+        XCTAssertEqual(converter.convertToHiragana("うしも行ったな"), "うしもいったな")
+        XCTAssertEqual(converter.convertToHiragana("実験を行った"), "じっけんおおこなった")
+        XCTAssertEqual(converter.convertToHiragana("それはー、現場"), "それわー、げんば")
+        // A small vowel after the same vowel is a stretch.
+        XCTAssertEqual(converter.convertToHiragana("すごぉい、なぁ"), "すごーい、なー")
+        XCTAssertEqual(converter.convertToHiragana("ファン"), "ふぁん")
+    }
+
     func testReadingOverrides() {
         let converter = KanjiConverter()
         // Morphological analyzer readings are adjusted to spoken forms.
-        XCTAssertEqual(converter.convertToHiragana("私は皆と日本へ行く"), "わたしわみんなとにほんえいく")
+        XCTAssertEqual(converter.convertToHiragana("私は皆と日本へ行く"), "わたしわみなとにほんえいく")
         XCTAssertEqual(converter.convertToHiragana("駅に一晩泊めてくれた"), "えきにひとばんとめてくれた")
         XCTAssertEqual(converter.convertToHiragana("一晩中"), "ひとばんじゅー")
         XCTAssertEqual(converter.convertToHiragana("一番いい"), "いちばんいー")

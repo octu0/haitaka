@@ -44,7 +44,7 @@ select { font: inherit; }
 </head>
 <body>
 <header>
-  <h1>語ごとの見直し <small style="font-weight:normal;font-size:13px"><a href="/">区間ごとの正誤表へ</a></small></h1>
+  <h1>語ごとの見直し <small style="font-weight:normal;font-size:13px"><a href="/">区間ごと</a>・<a href="/phrases">語ごと</a>・<a href="/phrases?src=ateji">当て字</a>・<a href="/readings">読み</a></small></h1>
   <div class="bar">
     <label>表示 <select id="filter">
       <option value="todo">未判定</option><option value="all">すべて</option>
@@ -135,7 +135,7 @@ function card(g, k) {
       let flagCls = 'flag';
       if (flagged.has(e.path)) { flag = '✓ 記録済み'; flagCls += ' done'; }
       return `<div class="ex"><audio controls preload="none" src="/audio?path=${encodeURIComponent(e.path)}"></audio>
-      <span>${mark(e.text, v.text)}${e.asr ? `<br><small style="color:var(--muted)">parakeet: ${esc(e.asr)}</small>` : ''} <button class="${flagCls}" onclick="flag(event, '${encodeURIComponent(e.path)}', ${k}, ${i}, ${j})">${flag}</button></span></div>`;
+      <span>${mark(e.text, v.text)}${e.asr ? `<br><small style="color:var(--muted)">${esc(e.asrLabel || 'parakeet')}: ${esc(e.asr)}</small>` : ''} <button class="${flagCls}" onclick="flag(event, '${encodeURIComponent(e.path)}', ${k}, ${i}, ${j})">${flag}</button></span></div>`;
     }).join('');
     let keepCls = 'keepone';
     let keepName = 'この書き方は置き換えない';
@@ -247,7 +247,8 @@ document.addEventListener('keydown', e => {
 });
 document.getElementById('filter').addEventListener('change', () => { current = 0; page = 0; touched = new Set(); render(); });
 
-fetch('/api/phrases').then(r => r.json()).then(d => {
+if (location.search.includes('src=ateji')) { document.querySelector('h1').firstChild.textContent = '当て字の見直し '; document.title = '当て字の見直し'; }
+fetch('/api/phrases' + location.search).then(r => r.json()).then(d => {
   groups = d.groups;
   flagged = new Set(d.flagged || []);
   document.getElementById('file').textContent = '規則: ' + d.rulesPath;
