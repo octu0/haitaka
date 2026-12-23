@@ -8,6 +8,7 @@ let package = Package(
     ],
     products: [
         .library(name: "Haitaka", targets: ["Haitaka"]),
+        .library(name: "Mecari", targets: ["Mecari"]),
         .executable(name: "train", targets: ["train"]),
         .executable(name: "transcribe", targets: ["transcribe"]),
         .executable(name: "mictrans", targets: ["mictrans"]),
@@ -33,6 +34,8 @@ let package = Package(
             ],
             path: "Sources/Haitaka"
         ),
+        // Japanese pronunciation prediction ported from google/mecari (Apache License 2.0, see Sources/Mecari/LICENSE).
+        .target(name: "Mecari", path: "Sources/Mecari", exclude: ["LICENSE"]),
         .executableTarget(
             name: "train",
             dependencies: ["Haitaka", .product(name: "MLX", package: "mlx-swift")],
@@ -69,6 +72,7 @@ let package = Package(
             name: "HaitakaTests",
             dependencies: ["Haitaka", .product(name: "MLX", package: "mlx-swift")],
             path: "Tests/HaitakaTests"
-        )
+        ),
+        .testTarget(name: "MecariTests", dependencies: ["Mecari"], path: "Tests/MecariTests")
     ]
 )
