@@ -88,7 +88,6 @@ enum NumberVerbalization {
     static let twoShort = Verbal("に", "二")
     static let fiveLong = Verbal("ごー", "五")
     static let fiveShort = Verbal("ご", "五")
-    static let sevenShichi = Verbal("しち", "七")
     static let dotTen = Verbal("てん", "点")
 
     static let hundreds = zip(["ひゃく", "にひゃく", "さんびゃく", "よんひゃく", "ごひゃく", "ろっぴゃく", "ななひゃく", "はっぴゃく", "きゅーひゃく"],
@@ -480,23 +479,5 @@ enum NumberVerbalization {
         default:
             break
         }
-    }
-
-    static func arabicDecimal(intPart: [UInt32], fracPart: [UInt32], quantity: String, omitNilFracPart: Bool,
-                              omitTrailingFracPartZeroes: Bool) -> [Verbal]? {
-        guard let i = parseArabicCardinal(intPart), let f = parseFraction(fracPart, arabicDigit) else {
-            return nil
-        }
-        return decimal(intPart: i, fracPart: f, quantity: quantity, omitNilFracPart: omitNilFracPart,
-                       omitTrailingFracPartZeroes: omitTrailingFracPartZeroes)
-    }
-
-    static func mixedKanjiDecimal(intPart: [UInt32], fracPart: [UInt32], quantity: String, omitNilFracPart: Bool,
-                                  omitTrailingFracPartZeroes: Bool) -> [Verbal]? {
-        guard let i = parseMixedKanjiCardinal(intPart), let f = parseFraction(fracPart, digitArabicOrKanji) else {
-            return nil
-        }
-        return decimal(intPart: i, fracPart: f, quantity: quantity, omitNilFracPart: omitNilFracPart,
-                       omitTrailingFracPartZeroes: omitTrailingFracPartZeroes)
     }
 }

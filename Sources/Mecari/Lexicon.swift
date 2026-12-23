@@ -1,13 +1,13 @@
 // Ported from google/mecari (Apache License 2.0). See LICENSE in this directory.
 
 /// One pronunciation part of a lexicon entry (an entry is a list of parts, one per sub-word).
-public struct PronPart: Equatable, Sendable {
-    public var pron: String
-    public var accents: [UInt8]
+struct PronPart: Equatable, Sendable {
+    var pron: String
+    var accents: [UInt8]
     /// The spelling of this part when the entry splits its surface.
-    public var spelling: String
+    var spelling: String
 
-    public init(pron: String, accents: [UInt8] = [], spelling: String = "") {
+    init(pron: String, accents: [UInt8] = [], spelling: String = "") {
         self.pron = pron
         self.accents = accents
         self.spelling = spelling
@@ -15,9 +15,9 @@ public struct PronPart: Equatable, Sendable {
 }
 
 /// Special pronunciations (mecari special_prons.h).
-public enum SpecialPron {
-    public static let unknown = "*"
-    public static let empty = "∅"
+enum SpecialPron {
+    static let unknown = "*"
+    static let empty = "∅"
 }
 
 /// The pronunciation lexicon: a spelling trie, and for each spelling an encoded list of entries.

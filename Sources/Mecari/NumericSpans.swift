@@ -15,20 +15,10 @@ struct NumericSpan {
     var isDecimalFrac: Bool { decimalQuantityStart != -1 }
     var hasDecimalQuantity: Bool { isDecimalFrac && decimalQuantityStart != span.end }
     var hasZero: Bool { digits.contains(0) }
-    var startsWithZero: Bool { digits.isEmpty != true && digits[0] == 0 }
-    var isDecimalPart: Bool { isDecimalInt || isDecimalFrac }
     var isTwoDigitsWithLeadingZero: Bool { digits.count == 2 && digits[0] == 0 }
 
     var verbalizableAsCardinal: Bool {
         digits.isEmpty != true && digits.count <= NumberVerbalization.maxCardinalDigits && (digits[0] != 0 || digits.count == 1)
-    }
-
-    var isArabicCardinal: Bool {
-        hasKanji != true && isDecimalInt != true && isDecimalFrac != true && verbalizableAsCardinal
-    }
-
-    var asInt: Int {
-        digits.reduce(0) { $0 * 10 + $1 }
     }
 
     func prevCodePoint(_ text: MecariText) -> UInt32 {

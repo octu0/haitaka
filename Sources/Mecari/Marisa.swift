@@ -317,10 +317,10 @@ final class MarisaLevel {
 }
 
 /// A mapped marisa trie: exact lookup, common prefix search and reverse lookup by key id.
-public final class MarisaTrie: @unchecked Sendable {
+final class MarisaTrie: @unchecked Sendable {
     let top: MarisaLevel
 
-    public init(_ bytes: UnsafeRawBufferPointer) throws {
+    init(_ bytes: UnsafeRawBufferPointer) throws {
         let header: [UInt8] = Array("We love Marisa.".utf8) + [0]
         if bytes.count < 16 || Array(bytes[0..<16]) != header {
             throw MecariError.badModel("marisa header")
@@ -332,11 +332,11 @@ public final class MarisaTrie: @unchecked Sendable {
         }
     }
 
-    public var count: Int {
+    var count: Int {
         top.terminals.ones
     }
 
-    public func lookup(_ key: [UInt8]) -> Int? {
+    func lookup(_ key: [UInt8]) -> Int? {
         key.withUnsafeBytes { q in
             var s = MarisaLevel.State()
             while s.queryPosition < q.count {
@@ -351,12 +351,12 @@ public final class MarisaTrie: @unchecked Sendable {
         }
     }
 
-    public func lookup(_ key: String) -> Int? {
+    func lookup(_ key: String) -> Int? {
         lookup(Array(key.utf8))
     }
 
     /// Keys that are prefixes of `query`, shortest first: (byte length, key id).
-    public func commonPrefixSearch(_ query: UnsafeRawBufferPointer) -> [(length: Int, id: Int)] {
+    func commonPrefixSearch(_ query: UnsafeRawBufferPointer) -> [(length: Int, id: Int)] {
         var out: [(length: Int, id: Int)] = []
         var s = MarisaLevel.State()
         if top.terminals[0] {
@@ -373,12 +373,12 @@ public final class MarisaTrie: @unchecked Sendable {
         return out
     }
 
-    public func commonPrefixSearch(_ query: [UInt8]) -> [(length: Int, id: Int)] {
+    func commonPrefixSearch(_ query: [UInt8]) -> [(length: Int, id: Int)] {
         query.withUnsafeBytes { commonPrefixSearch($0) }
     }
 
     /// The key with this id.
-    public func reverseLookup(_ id: Int) -> [UInt8] {
+    func reverseLookup(_ id: Int) -> [UInt8] {
         var s = MarisaLevel.State()
         s.nodeId = top.terminals.select1(id)
         if s.nodeId == 0 {
@@ -398,10 +398,5 @@ public final class MarisaTrie: @unchecked Sendable {
             }
             s.nodeId = top.louds.select1(s.nodeId) - s.nodeId - 1
         }
-    }
-
-    /// Every (key, id) in id order. Used for small tries.
-    public func allKeys() -> [[UInt8]] {
-        (0..<count).map { reverseLookup($0) }
     }
 }

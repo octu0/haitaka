@@ -31,7 +31,7 @@ enum FarmHash {
         return h &* 5 &+ 0xE6546B64
     }
 
-    public static func hash32(_ s: UnsafeRawBufferPointer) -> UInt32 {
+    static func hash32(_ s: UnsafeRawBufferPointer) -> UInt32 {
         let n = s.count
         @inline(__always) func fetch(_ p: Int) -> UInt32 { readUInt32(s, p) }
         if n <= 4 {
@@ -129,11 +129,11 @@ enum FarmHash {
         return h
     }
 
-    public static func hash32(_ bytes: [UInt8]) -> UInt32 {
+    static func hash32(_ bytes: [UInt8]) -> UInt32 {
         bytes.withUnsafeBytes { hash32($0) }
     }
 
-    public static func hash32(_ s: String) -> UInt32 {
+    static func hash32(_ s: String) -> UInt32 {
         hash32(Array(s.utf8))
     }
 }

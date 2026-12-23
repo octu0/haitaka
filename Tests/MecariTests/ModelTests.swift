@@ -94,7 +94,7 @@ final class GoldenTests: XCTestCase {
             var same = 0
             let start = Date()
             for (i, line) in expected.enumerated() where i < inputs.count && line.isEmpty != true {
-                let out = MecariAnalyzer.mcorpusLine(analyzer.analyze(String(inputs[i])))
+                let out = MCorpus.line(analyzer.analyze(String(inputs[i])))
                 outputs.append(out)
                 if out == line {
                     same += 1

@@ -9,11 +9,11 @@ final class Populator {
     /// Spans of semiotic nodes, in insertion order (a hash set in the C++).
     var semioticSpans: [(Int, Int)] = []
 
-    let suffixWords: SuffixWordVerbalizer?
-    let money: MonetaryData?
-    let foreignToKana: ForeignToKana?
+    let suffixWords: SuffixWordVerbalizer
+    let money: MonetaryData
+    let foreignToKana: ForeignToKana
 
-    init(lattice: Lattice, lexicon: Lexicon, suffixWords: SuffixWordVerbalizer?, money: MonetaryData?, foreignToKana: ForeignToKana?) {
+    init(lattice: Lattice, lexicon: Lexicon, suffixWords: SuffixWordVerbalizer, money: MonetaryData, foreignToKana: ForeignToKana) {
         self.money = money
         self.foreignToKana = foreignToKana
         self.lattice = lattice
@@ -30,17 +30,13 @@ final class Populator {
         populateUnknownNodes()
         populateFallback()
         finishSemiotics()
-        if let v = suffixWords {
-            applyNumberSuffix(v)
-        }
+        applyNumberSuffix(suffixWords)
     }
 
     func populateAfterDictionary() {
         let numericSpans = NumericSpans.find(text)
         populateNumbers(numericSpans)
-        if let m = money {
-            populateMoney(m, numericSpans)
-        }
+        populateMoney(money, numericSpans)
         populateIterationMark()
     }
 
@@ -291,7 +287,7 @@ final class Populator {
             return
         }
         var transliterated = false
-        if let ftk = foreignToKana, let prons = ftk.transliterate(lattice.surface(id)) {
+        if let prons = foreignToKana.transliterate(lattice.surface(id)) {
             lattice.nodes[id].parts = prons.map { PronPart(pron: $0) }
             lattice.nodes[id].attributes.insert(.aswd)
             transliterated = true

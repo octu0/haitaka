@@ -10,24 +10,8 @@ func readingConverter() throws -> KanjiConverter {
 }
 
 final class KanjiConverterTests: XCTestCase {
-    func testKanaNormalization() throws {
+    func testEmptyInput() throws {
         let converter = try readingConverter()
-        
-        let text = "カタカナとひらがな"
-        let normalized = converter.normalizeKana(text)
-        XCTAssertEqual(normalized, "かたかなとひらがな")
-        
-        // Kanji is left unchanged.
-        let kanjiText = "日本語"
-        let kanjiRes = converter.normalizeKana(kanjiText)
-        XCTAssertEqual(kanjiRes, "日本語")
-    }
-
-    func testEmptyAndSpecialCharacters() throws {
-        let converter = try readingConverter()
-        
-        let empty = converter.normalizeKana("")
-        XCTAssertEqual(empty, "")
         XCTAssertEqual(converter.convertToHiragana(""), "")
     }
 
@@ -80,13 +64,9 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("あ――"), "あー")
         XCTAssertEqual(converter.convertToHiragana("え——"), "えー")
 
-        // normalizeKana and kanaOnly normalize the same way.
-        XCTAssertEqual(converter.normalizeKana("ら〜めん"), "らーめん")
-        XCTAssertEqual(converter.normalizeKana("う～ん"), "うーん")
-        XCTAssertEqual(converter.normalizeKana("らｰめん"), "らーめん")
-        XCTAssertEqual(converter.kanaOnly("あ〜い～う"), "あーいーう")
-        XCTAssertEqual(converter.kanaOnly("らｰめん"), "らーめん")
-        XCTAssertEqual(converter.kanaOnly("あ――"), "あーー")
+        XCTAssertEqual(KanjiConverter.kanaOnly("あ〜い～う"), "あーいーう")
+        XCTAssertEqual(KanjiConverter.kanaOnly("らｰめん"), "らーめん")
+        XCTAssertEqual(KanjiConverter.kanaOnly("あ――"), "あーー")
     }
 
     func testPronunciationNormalization() throws {
@@ -167,7 +147,6 @@ final class KanjiConverterTests: XCTestCase {
         let converter = try readingConverter()
 
         XCTAssertTrue(converter.tokenize("").isEmpty)
-        XCTAssertEqual(converter.normalizeKana(""), "")
         XCTAssertEqual(converter.convertToHiragana(""), "")
 
         // Wave dashes and prolonged marks only.
@@ -260,6 +239,12 @@ final class KanjiConverterTests: XCTestCase {
 
     func testReadingOverrides() throws {
         let converter = try readingConverter()
+        // Readings mecari gets wrong (reviewedReadings), also when it splits a word (雑 + 談).
+        XCTAssertEqual(converter.convertToHiragana("いつも昼間配信してる"), "いつもひるまはいしんしてる")
+        XCTAssertEqual(converter.convertToHiragana("今、雑談の難しさ"), "いま、ざつだんのむずかしさ")
+        XCTAssertEqual(converter.convertToHiragana("結局、あの後、2時まで"), "けっきょく、あのあと、にじまで")
+        XCTAssertEqual(converter.convertToHiragana("さすがにこの後は行っちゃう"), "さすがにこのあとわいっちゃう")
+        XCTAssertEqual(converter.convertToHiragana("雑巾と雑談"), "ぞーきんとざつだん")
         // Spoken readings in context (皆 is みんな in speech).
         XCTAssertEqual(converter.convertToHiragana("私は皆と日本へ行く"), "わたしわみんなとにほんえいく")
         XCTAssertEqual(converter.convertToHiragana("駅に一晩泊めてくれた"), "えきにひとばんとめてくれた")
@@ -341,6 +326,8 @@ final class KanjiConverterTests: XCTestCase {
         // Runs of 「ー」 collapse to one.
         XCTAssertEqual(converter.convertToHiragana("ありがとうー"), "ありがとー")
         XCTAssertEqual(converter.convertToHiragana("完璧なアート"), "かんぺきなあーと")
+        XCTAssertEqual(converter.convertToHiragana("それがいい"), "それがいー")
+        XCTAssertEqual(converter.convertToHiragana("体にいい"), "からだにいー")
         XCTAssertEqual(converter.convertToHiragana("あーーー、うん"), "あー、うん")
     }
 
@@ -366,5 +353,9 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("君を思い出すよ"), "きみおおもいだすよ")
         XCTAssertEqual(converter.convertToHiragana("でも君は"), "でもきみわ")
         XCTAssertEqual(converter.convertToHiragana("たかし君が来た"), "たかしくんがきた")
+        // 方 is ほー after の, た, だ and かた elsewhere.
+        XCTAssertEqual(converter.convertToHiragana("こっちの方がいい、行った方が"), "こっちのほーがいー、いったほーが")
+        XCTAssertEqual(converter.convertToHiragana("あの方の考え方"), "あのかたのかんがえかた")
+        XCTAssertEqual(converter.convertToHiragana("でも、君は"), "でも、きみわ")
     }
 }

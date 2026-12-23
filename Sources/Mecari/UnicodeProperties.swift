@@ -37,7 +37,6 @@ enum Block {
     static let alphabeticPresentationForms = 80
     static let halfwidthAndFullwidthForms = 87
     static let mathematicalAlphanumericSymbols = 93
-    static let katakanaPhoneticExtensions = 107
     static let enclosedAlphanumericSupplement = 195
     static let enclosedIdeographicSupplement = 196
 }
@@ -62,9 +61,7 @@ struct CodePointProperties {
     var isEmojiModifier: Bool { packed >> 20 & 1 == 1 }
     var isRegionalIndicator: Bool { packed >> 21 & 1 == 1 }
     var isVariationSelector: Bool { packed >> 22 & 1 == 1 }
-    var isUppercase: Bool { packed >> 23 & 1 == 1 }
     var isDigit: Bool { packed >> 24 & 1 == 1 }
-    var isPrint: Bool { packed >> 25 & 1 == 1 }
     var block: Int { Int(packed >> 26 & 0x1FF) }
     /// mecari character category as its feature letter ('A' + enum).
     var category: UInt8 { UInt8(packed >> 35 & 0x3F) + 65 }

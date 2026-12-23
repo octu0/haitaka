@@ -2,11 +2,11 @@
 import Foundation
 
 /// A read-only memory-mapped file. The model is used in place, as the C++ library does.
-public final class MappedFile: @unchecked Sendable {
-    public let bytes: UnsafeRawBufferPointer
+final class MappedFile: @unchecked Sendable {
+    let bytes: UnsafeRawBufferPointer
     private let length: Int
 
-    public init(path: String) throws {
+    init(path: String) throws {
         let fd = open(path, O_RDONLY)
         if fd < 0 {
             throw MecariError.cannotOpen(path)

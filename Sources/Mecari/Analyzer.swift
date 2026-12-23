@@ -1,10 +1,19 @@
 // Ported from google/mecari (Apache License 2.0). See LICENSE in this directory.
 
 /// One word of the best path.
-public struct MecariToken: Equatable, Sendable {
+public struct MecariToken: Sendable {
     public var surface: String
-    public var prons: [String]
-    public var hasPrecedingSpace: Bool
+    var prons: [String]
+    var hasPrecedingSpace: Bool
+
+    /// The spoken reading: the prons joined, without pauses (sil-*), unknown (*) and empty (∅) parts.
+    public var reading: String {
+        var out = ""
+        for pron in prons where pron.isEmpty != true && pron.hasPrefix("sil") != true && pron != SpecialPron.unknown && pron != SpecialPron.empty {
+            out += pron.replacingOccurrences(of: " ", with: "")
+        }
+        return out
+    }
 }
 
 /// Pronunciation-only mecari analyzer (mecari_prons.bin, `MJL0`).
@@ -12,9 +21,9 @@ public final class MecariAnalyzer: @unchecked Sendable {
     let file: MappedFile
     let lexicon: Lexicon
     let features: FeatureExtractor
-    let suffixWords: SuffixWordVerbalizer?
-    let money: MonetaryData?
-    let foreignToKana: ForeignToKana?
+    let suffixWords: SuffixWordVerbalizer
+    let money: MonetaryData
+    let foreignToKana: ForeignToKana
 
     public init(modelPath: String) throws {
         file = try MappedFile(path: modelPath)
@@ -22,26 +31,15 @@ public final class MecariAnalyzer: @unchecked Sendable {
             throw MecariError.badModel("identifier")
         }
         let root = FlatTable.root(file.bytes)
-        guard let populator = root.nested(0), let dictionary = populator.nested(5), let scorer = root.nested(1) else {
+        guard let populator = root.nested(0), let dictionary = populator.nested(5), let scorer = root.nested(1),
+              let suffix = populator.nested(1), let monetary = populator.nested(3), let foreign = populator.nested(7) else {
             throw MecariError.badModel("sections")
         }
         lexicon = try Lexicon(table: dictionary)
         features = try FeatureExtractor(table: scorer)
-        if let t = populator.nested(1) {
-            suffixWords = try SuffixWordVerbalizer(table: t)
-        } else {
-            suffixWords = nil
-        }
-        if let t = populator.nested(3) {
-            money = try MonetaryData(table: t)
-        } else {
-            money = nil
-        }
-        if let t = populator.nested(7) {
-            foreignToKana = try ForeignToKana(table: t)
-        } else {
-            foreignToKana = nil
-        }
+        suffixWords = try SuffixWordVerbalizer(table: suffix)
+        money = try MonetaryData(table: monetary)
+        foreignToKana = try ForeignToKana(table: foreign)
     }
 
     func buildLattice(_ normalized: String) -> Lattice {
@@ -63,66 +61,6 @@ public final class MecariAnalyzer: @unchecked Sendable {
             let node = lattice.nodes[id]
             return MecariToken(surface: lattice.surface(id), prons: node.parts.map(\.pron), hasPrecedingSpace: node.surfaceBegin != node.begin)
         }
-    }
-
-    /// The line in mecari's mcorpus form (`surface{pron pron}` …), as `mecari_analyze_main` prints it.
-    public static func mcorpusLine(_ tokens: [MecariToken]) -> String {
-        func escape(_ s: String) -> String {
-            var out = ""
-            for c in s.unicodeScalars {
-                if "\\#{}()[]<>".unicodeScalars.contains(c) {
-                    out.append("\\")
-                }
-                out.unicodeScalars.append(c)
-            }
-            return out
-        }
-        enum Item {
-            case unannotated(String)
-            case pron(String, String, Bool)
-        }
-        var items: [Item] = []
-        for token in tokens {
-            let unannotated = token.prons.isEmpty || (token.prons.count == 1 && token.prons[0] == SpecialPron.unknown)
-            var prevUnannotated = false
-            if case .unannotated = items.last {
-                prevUnannotated = true
-            }
-            let explicitSpan = prevUnannotated || token.surface.isEmpty
-            var tokenText = token.surface
-            if token.hasPrecedingSpace {
-                if unannotated != true && explicitSpan {
-                    if prevUnannotated, case .unannotated(let t) = items.removeLast() {
-                        items.append(.unannotated(t + " "))
-                    } else {
-                        items.append(.unannotated(" "))
-                    }
-                } else {
-                    tokenText = " " + token.surface
-                }
-            }
-            if unannotated {
-                items.append(.unannotated(tokenText))
-            } else {
-                let pron = token.prons.joined(separator: " ").replacingOccurrences(of: SpecialPron.empty, with: "")
-                items.append(.pron(tokenText, pron, explicitSpan))
-            }
-        }
-        var out = ""
-        for item in items {
-            switch item {
-            case .unannotated(let t):
-                out += escape(t)
-            case .pron(let t, let p, let explicit):
-                if explicit {
-                    out += "[" + escape(t) + "]"
-                } else {
-                    out += escape(t)
-                }
-                out += "{" + escape(p) + "}"
-            }
-        }
-        return out
     }
 }
 

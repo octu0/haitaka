@@ -69,12 +69,10 @@ public final class SpeechDataset: @unchecked Sendable {
     }
 
     /// Builds the dataset from manifest pairs. Utterances that yield no feature frames are dropped. `hiragana`, when
-    /// given, holds the kana of each pair's text (already converted by the caller); otherwise `converter` converts it
-    /// here, and without either the kana stay empty.
+    /// given, holds the kana of each pair's text; otherwise the kana stay empty.
     public static func lazyFromManifest(
         pairs: [(path: String, text: String)],
         workers: Int = 8,
-        converter: KanjiConverter? = nil,
         frameCountCache: String? = nil,
         hiragana: [String]? = nil
     ) -> SpeechDataset {
@@ -111,13 +109,7 @@ public final class SpeechDataset: @unchecked Sendable {
                         }
                     }
                     if 0 < frameCount {
-                        var kana = ""
-                        if let given = hiragana {
-                            kana = given[i]
-                        }
-                        if hiragana == nil, let c = converter {
-                            kana = c.convertToHiragana(pair.text)
-                        }
+                        let kana = hiragana?[i] ?? ""
                         buffer.items[i] = SampleMeta(path: pair.path, rawText: pair.text, hiraganaText: kana, frameCount: frameCount)
                     }
                 }

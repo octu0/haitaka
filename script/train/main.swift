@@ -318,7 +318,6 @@ let startTime = CFAbsoluteTimeGetCurrent()
 let dataset = SpeechDataset.lazyFromManifest(
     pairs: rawPairs.prefix(sampleLimit).map { (path: $0.path, text: $0.text) },
     workers: numWorkers,
-    converter: readingConverter,
     frameCountCache: Defaults.frameCountCache,
     hiragana: trainKanaLines
 )

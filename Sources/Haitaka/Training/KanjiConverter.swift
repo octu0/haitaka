@@ -8,10 +8,6 @@ import Mecari
 public struct KanjiConverter: Sendable {
     let analyzer: MecariAnalyzer
 
-    public init(analyzer: MecariAnalyzer) {
-        self.analyzer = analyzer
-    }
-
     /// Loads the mecari pronunciation model (mecari_prons.bin).
     public init(modelPath: String) throws {
         analyzer = try MecariAnalyzer(modelPath: modelPath)
@@ -21,11 +17,6 @@ public struct KanjiConverter: Sendable {
     public struct Token: Sendable {
         public let surface: String
         public let reading: String
-
-        public init(surface: String, reading: String) {
-            self.surface = surface
-            self.reading = reading
-        }
     }
 
     /// Whether the scalar is a long-vowel mark or a stretch mark (wave dash, tildes, half-width ｰ, bars, dashes).
@@ -109,14 +100,23 @@ public struct KanjiConverter: Sendable {
         return String(out)
     }
 
-    /// Words before which 「方」 is the person (あの方) rather than the side or way (こっちの方が, 行った方がいい).
-    static let personDemonstratives: Set<String> = ["この", "その", "あの", "どの"]
+    /// Words after which 「方」 is the side ほう (こっちの方が, 行った方がいい) rather than the person or the way かた, which
+    /// mecari reads everywhere (あの方, 考え方, やってる方).
+    static let sidePredecessors: Set<String> = ["の", "た", "だ"]
 
-    /// Spoken readings chosen by policy where mecari gives another one: (surface, mecari reading) -> reading.
+    /// Readings chosen by label policy where mecari reads otherwise: surface -> (reading -> spoken reading).
     static let policyReadings: [String: [String: String]] = [
         "いう": ["いう": "ゆー"],
         "言う": ["いう": "ゆー"],
         "良い": ["よい": "いー"],
+    ]
+
+    /// Readings mecari gets wrong, decided by ear: surface -> (reading -> heard reading), all pronunciation kana.
+    /// label-errata's apply_readings.py rewrites this table from .tmp/labelclean/reading_rules.tsv.
+    static let reviewedReadings: [String: [String: String]] = [
+        "後": ["のち": "あと"],
+        "昼間": ["ちゅーかん": "ひるま"],
+        "雑": ["ぞー": "ざつ"],
     ]
 
     static let demonstratives: Set<String> = ["これ", "それ", "あれ", "どれ", "ここ", "そこ", "あそこ", "こっち", "そっち", "あっち"]
@@ -135,18 +135,19 @@ public struct KanjiConverter: Sendable {
         return isKatakana(last) || (0x4E00 <= last.value && last.value <= 0x9FFF) || (0x3400 <= last.value && last.value <= 0x4DBF)
     }
 
-    /// Reading of a token under the label policy, given mecari's reading and the tokens before it.
+    /// Reading of a token under the label policy and the reviewed readings, given its pronunciation kana and the tokens
+    /// before it.
     static func policyReading(surface: String, reading: String, previous: [Token]) -> String {
-        if let r = policyReadings[surface]?[reading] {
+        if let r = reviewedReadings[surface]?[reading] ?? policyReadings[surface]?[reading] {
             return r
         }
         let prev = previous.last
-        // mecari reads 方 as the person かた even where it is the side or way (こっちの方が, 行った方がいい).
-        if surface == "方" && reading == "かた" && personDemonstratives.contains(prev?.surface ?? "") != true {
+        if surface == "方" && reading == "かた" && sidePredecessors.contains(prev?.surface ?? "") {
             return "ほー"
         }
         // 君 is くん after a name (たかし君) and the pronoun きみ at the start or after particles and conjunctions.
-        if surface == "君" && reading == "きみ", let p = prev, p.reading.isEmpty != true, kimiPredecessors.contains(p.surface) != true {
+        if surface == "君" && reading == "きみ", let p = prev, p.reading.contains(where: { punctuation.contains($0) != true }),
+           kimiPredecessors.contains(p.surface) != true {
             return "くん"
         }
         // The particle は stretched (それはー, 人はー) is わー after a noun or a demonstrative; elsewhere (あはー) it is the
@@ -158,63 +159,33 @@ public struct KanjiConverter: Sendable {
     }
 
     /// A stretch split off its word (ありがと + うー, そ + うー) lengthens the word's last vowel: the vowel becomes ー.
-    static func joinStretch(_ reading: String, after previous: String) -> String {
+    /// Only a token written as the stretch itself counts, so a word read the same way (に + いい) is kept.
+    static func joinStretch(_ reading: String, surface: String, after previous: String) -> String {
         let chars = Array(reading)
-        guard 2 <= chars.count, chars.dropFirst().allSatisfy({ $0 == "ー" }), let last = previous.last,
-              let prevVowel = vowel(of: last) else {
+        guard 2 <= chars.count, surface == reading, chars.dropFirst().allSatisfy({ $0 == "ー" }), let last = previous.last,
+              let prevVowel = vowel(of: last), lengthens(prevVowel, chars[0]) else {
             return reading
         }
-        var lengthens = false
-        switch chars[0] {
-        case "う":
-            lengthens = prevVowel == "お" || prevVowel == "う"
-        case "い":
-            lengthens = prevVowel == "い" || prevVowel == "え"
-        case "え", "お", "あ":
-            lengthens = prevVowel == chars[0]
-        default:
-            break
-        }
-        if lengthens {
-            return String(chars.dropFirst())
-        }
-        return reading
+        return String(chars.dropFirst())
     }
 
     /// Splits text into morphemes, returning surface forms and readings together.
     public func tokenize(_ text: String) -> [Token] {
         let clean = Self.removeLaughAnnotations(Self.normalizeDashes(text))
-        if clean.isEmpty {
-            return []
-        }
         var tokens: [Token] = []
         for t in analyzer.analyze(clean) {
-            var reading = ""
-            for pron in t.prons where Self.isSpoken(pron) {
-                reading += pron.replacingOccurrences(of: " ", with: "")
-            }
+            let reading = t.reading
             if reading.isEmpty {
                 // Pauses (sil-m, sil-s) and unread symbols: keep the punctuation marks the surface carries.
-                tokens.append(Token(surface: t.surface, reading: String(kanaOnly(t.surface).filter { Self.punctuation.contains($0) })))
+                tokens.append(Token(surface: t.surface, reading: String(Self.kanaOnly(t.surface).filter { Self.punctuation.contains($0) })))
                 continue
             }
-            reading = Self.policyReading(surface: t.surface, reading: reading, previous: tokens)
-            // The particles は and へ keep mecari's reading, which tells them from は in laughter (あははは).
-            if t.surface != "は" && t.surface != "へ" {
-                reading = Self.pronunciation(surface: t.surface, reading: reading)
-            }
-            reading = Self.joinStretch(reading, after: tokens.last?.reading ?? "")
-            tokens.append(Token(surface: t.surface, reading: kanaOnly(reading)))
+            let pronounced = Self.pronunciation(surface: t.surface, reading: reading)
+            let spoken = Self.joinStretch(Self.policyReading(surface: t.surface, reading: pronounced, previous: tokens), surface: t.surface,
+                                          after: tokens.last?.reading ?? "")
+            tokens.append(Token(surface: t.surface, reading: Self.kanaOnly(spoken)))
         }
         return tokens
-    }
-
-    /// Whether a mecari pronunciation is a spoken reading rather than a pause or a special mark.
-    static func isSpoken(_ pron: String) -> Bool {
-        if pron.isEmpty || pron.hasPrefix("sil") {
-            return false
-        }
-        return pron != "*" && pron != "∅"
     }
 
     /// Spoken readings of words read either way; the training reading is the one mecari picks in context.
@@ -265,6 +236,20 @@ public struct KanjiConverter: Sendable {
         }
     }
 
+    /// Whether `kana` after a kana with the vowel `vowel` only lengthens it (おう, おお, えい, ええ, ああ, いい, うう).
+    static func lengthens(_ vowel: Character, _ kana: Character) -> Bool {
+        switch kana {
+        case "う":
+            return vowel == "お" || vowel == "う"
+        case "い":
+            return vowel == "い" || vowel == "え"
+        case "え", "お", "あ":
+            return vowel == kana
+        default:
+            return false
+        }
+    }
+
     /// Verbs whose final 「う」 is kept rather than lengthened (dictionary form ending in an o- or u-row kana + う).
     /// Volitional forms (行こう, 見よう) and kana words such as 「そう」, 「もう」, 「ありがとう」 are long vowels, so only listed verbs are kept.
     static let uEndingVerbs: Set<String> = [
@@ -277,20 +262,12 @@ public struct KanjiConverter: Sendable {
     /// Training targets must correspond to sounds. In orthography the same sound [oː] is written
     /// 「おう」, 「おお」, or 「ー」, and the particles 「は」 and 「を」 are pronounced わ and お.
     /// The stage-2 kana-to-kanji dictionary is built from the same readings, so the pipeline stays consistent.
-    ///   - Particles 「は」, 「へ」 (standalone tokens) -> わ, え; 「を」 -> お
+    ///   - 「を」 -> お (mecari already reads the particles は and へ as わ and え)
     ///   - ぢ, づ -> じ, ず
     ///   - The second kana of a same-vowel pair (おう, おお, えい, ええ, ああ, いい, うう) -> ー,
     ///     except the final う of verbs in `uEndingVerbs` (思う, 追う, 食う), and except えい inside
     ///     katakana loanwords (メイン, メイク, ベイビー), where the い is pronounced.
     static func pronunciation(surface: String, reading: String) -> String {
-        switch surface {
-        case "は":
-            return "わ"
-        case "へ":
-            return "え"
-        default:
-            break
-        }
         let chars = Array(reading)
         var result: [Character] = []
         result.reserveCapacity(chars.count)
@@ -309,24 +286,10 @@ public struct KanjiConverter: Sendable {
             default:
                 break
             }
-            if 0 < i, let prevVowel = Self.vowel(of: result[result.count - 1]) {
-                let isLast = (i == chars.count - 1)
-                var lengthens = false
-                switch c {
-                case "う":
-                    lengthens = (prevVowel == "お" || prevVowel == "う") && (isLast && keepsFinalU) != true
-                case "い":
-                    lengthens = prevVowel == "い" || (prevVowel == "え" && loanword != true)
-                case "え":
-                    lengthens = (prevVowel == "え")
-                case "お":
-                    lengthens = (prevVowel == "お")
-                case "あ":
-                    lengthens = (prevVowel == "あ")
-                default:
-                    break
-                }
-                if lengthens {
+            if let last = result.last, let prevVowel = Self.vowel(of: last), Self.lengthens(prevVowel, c) {
+                let keptU = c == "う" && i == chars.count - 1 && keepsFinalU
+                let keptEi = c == "い" && prevVowel == "え" && loanword
+                if keptU != true && keptEi != true {
                     c = "ー"
                 }
             }
@@ -343,7 +306,7 @@ public struct KanjiConverter: Sendable {
 
     /// Keeps hiragana, the long-vowel mark and the four punctuation marks; ASCII and full-width
     /// variants of the marks are folded into 、。？！.
-    public func kanaOnly(_ text: String) -> String {
+    public static func kanaOnly(_ text: String) -> String {
         // Normalize to precomposed form, then select scalar by scalar. Checking by grapheme cluster
         // would let kana with combining marks (e.g. 「を」 + dakuten) through as one character and grow the vocabulary without bound.
         var result = ""
@@ -352,7 +315,7 @@ public struct KanjiConverter: Sendable {
             switch val {
             case 0x3041...0x3096, 0x30FC:
                 result.unicodeScalars.append(scalar)
-            case _ where Self.isProlongedMark(val):
+            case _ where isProlongedMark(val):
                 result.append("ー")
             case 0x3001, 0xFF0C, 0x2C:
                 result.append("、")
@@ -423,38 +386,6 @@ public struct KanjiConverter: Sendable {
 
     /// Normalizes text to hiragana with punctuation (see `kanaOnly`).
     public func convertToHiragana(_ text: String) -> String {
-        if text.isEmpty {
-            return ""
-        }
-        var rawHira = ""
-        for token in tokenize(text) {
-            rawHira.append(token.reading)
-        }
-        return Self.tidyKana(kanaOnly(rawHira))
-    }
-
-    /// Converts katakana to hiragana.
-    public func normalizeKana(_ text: String) -> String {
-        if text.isEmpty {
-            return ""
-        }
-        var normalized = ""
-        for scalar in text.unicodeScalars {
-            let val = scalar.value
-            switch val {
-            case 0x30A1...0x30F6:
-                switch UnicodeScalar(val - 0x60) {
-                case .some(let hScalar):
-                    normalized.append(Character(hScalar))
-                case .none:
-                    normalized.append(Character(scalar))
-                }
-            case _ where Self.isProlongedMark(val):
-                normalized.append("ー")
-            default:
-                normalized.append(Character(scalar))
-            }
-        }
-        return normalized
+        Self.tidyKana(tokenize(text).map(\.reading).joined())
     }
 }
