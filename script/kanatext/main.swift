@@ -8,7 +8,7 @@ setbuf(stdout, nil)
 
 // Streaming kana-to-text converter: pronunciation kana (the acoustic model's targets) → text with kanji, Latin letters
 // and punctuation, unit by unit (a unit ends at a punctuation mark).
-//   kanatext prepare --english-dict <cmudict> <in.tsv> <out.tsv>      stream \t text  →  stream \t kana \t text
+//   kanatext prepare --mecari-model <mecari_prons.bin> <in.tsv> <out.tsv>      stream \t text  →  stream \t kana \t text
 //   kanatext train --out <dir> [-e epochs] [--eval <prepared.tsv>]... <prepared train.tsv>
 //   kanatext eval --model <dir> [--kana-from <eval dump.jsonl>] <prepared.tsv>...  (per line, and per stream: lines in
 //     label order as one sequence). Writes label, text, per-line and per-stream output to <dir>/outputs_<name>.
@@ -343,13 +343,12 @@ while argIdx < args.count {
 
 switch command {
 case "prepare":
-    guard let dictPath = options["--english-dict"]?.first, positional.count == 2 else {
-        fail("usage: kanatext prepare --english-dict <cmudict> <in.tsv> <out.tsv>")
+    guard let dictPath = options["--mecari-model"]?.first, positional.count == 2 else {
+        fail("usage: kanatext prepare --mecari-model <mecari_prons.bin> <in.tsv> <out.tsv>")
     }
-    guard let english = try? EnglishPronunciations(contentsOfFile: dictPath) else {
+    guard let converter = try? KanjiConverter(modelPath: dictPath) else {
         fail("cannot read \(dictPath)")
     }
-    let converter = KanjiConverter(english: english)
     let lines = readLines(positional[0])
     var out = [String](repeating: "", count: lines.count)
     DispatchQueue.concurrentPerform(iterations: 16) { worker in

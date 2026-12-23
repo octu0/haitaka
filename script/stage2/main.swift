@@ -6,7 +6,7 @@ setbuf(stdout, nil)
 // Evaluates kana-kanji conversion alone by feeding the reference kana; no acoustic model is needed.
 
 var datasetPath = ""
-var englishDictPath = ""
+var mecariModelPath = ""
 var dictSamples = 0        // lines used to build the dictionary and vocabulary (0 = all)
 var showExamples = 3
 var nbest = 0              // 0 disables N-best evaluation
@@ -22,9 +22,9 @@ while argIdx < args.count {
             datasetPath = args[argIdx + 1]
             argIdx += 1
         }
-    case "--english-dict":
+    case "--mecari-model":
         if (argIdx + 1) < args.count {
-            englishDictPath = args[argIdx + 1]
+            mecariModelPath = args[argIdx + 1]
             argIdx += 1
         }
     case "-s", "--samples":
@@ -61,13 +61,13 @@ while argIdx < args.count {
     argIdx += 1
 }
 
-if datasetPath.isEmpty || englishDictPath.isEmpty {
-    print("Error: specify a dataset directory and an English pronunciation dictionary.")
-    print("  Usage: stage2 -d <dataset-dir> --english-dict <cmudict> [-s dict-lines] [--examples count]")
+if datasetPath.isEmpty || mecariModelPath.isEmpty {
+    print("Error: specify a dataset directory and the mecari pronunciation model.")
+    print("  Usage: stage2 -d <dataset-dir> --mecari-model <mecari_prons.bin> [-s dict-lines] [--examples count]")
     exit(1)
 }
-guard let englishDict = try? EnglishPronunciations(contentsOfFile: englishDictPath) else {
-    print("Error: cannot read pronunciation dictionary \(englishDictPath).")
+guard let converter = try? KanjiConverter(modelPath: mecariModelPath) else {
+    print("Error: cannot read the mecari pronunciation model \(mecariModelPath).")
     exit(1)
 }
 
@@ -99,7 +99,6 @@ if dictSamples == 0 {
 }
 let dictTexts = Array(texts.prefix(dictLimit))
 
-let converter = KanjiConverter(english: englishDict)
 let dictionary = KanaKanjiDictionary()
 dictionary.buildFromCorpus(rawTexts: dictTexts, converter: converter)
 if extraCorpusPath.isEmpty != true {

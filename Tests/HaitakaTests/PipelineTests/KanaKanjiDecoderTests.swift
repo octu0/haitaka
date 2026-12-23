@@ -113,13 +113,14 @@ final class KanaKanjiDecoderTests: XCTestCase {
     }
 
     /// Tokenizing in parallel gives the same dictionary as one worker.
-    func testParallelBuildMatchesSingleWorker() {
+    func testParallelBuildMatchesSingleWorker() throws {
+        let converter = try readingConverter()
         let corpus = ["人工知能の技術が進歩している。", "今日は良い天気ですね。", "私は皆と行く。", "明日も天気が良いといいな、と思う。",
                       "技術の進歩はすごい。", "皆さん、こんにちは。", "人工の湖が見える。", "良い天気だね！"]
         let single = KanaKanjiDictionary()
-        single.buildFromCorpus(rawTexts: corpus, workers: 1)
+        single.buildFromCorpus(rawTexts: corpus, converter: converter, workers: 1)
         let parallel = KanaKanjiDictionary()
-        parallel.buildFromCorpus(rawTexts: corpus, workers: 4)
+        parallel.buildFromCorpus(rawTexts: corpus, converter: converter, workers: 4)
         XCTAssertEqual(parallel.count, single.count)
         for reading in ["じんこー", "てんき", "わたし", "みんな", "ぎじゅつ", "しんぽ"] {
             XCTAssertEqual(parallel.lookupExact(reading: reading).map { "\($0.surface):\($0.frequency)" },
@@ -128,13 +129,14 @@ final class KanaKanjiDecoderTests: XCTestCase {
         XCTAssertEqual(parallel.sentenceFinalPunctuation, single.sentenceFinalPunctuation)
     }
 
-    func testBuildFromCorpusRetainsSeedVocabulary() {
+    func testBuildFromCorpusRetainsSeedVocabulary() throws {
+        let converter = try readingConverter()
         let dict = KanaKanjiDictionary()
         let corpus = [
             "人工知能の技術が進歩している。",
             "今日は良い天気ですね。"
         ]
-        dict.buildFromCorpus(rawTexts: corpus)
+        dict.buildFromCorpus(rawTexts: corpus, converter: converter)
 
         // Corpus words are indexed by pronunciation kana (おう -> おー).
         let jinkouHits = dict.lookupExact(reading: "じんこー")
@@ -142,7 +144,7 @@ final class KanaKanjiDecoderTests: XCTestCase {
         XCTAssertEqual(jinkouHits.first?.surface, "人工")
 
         // Alternative spoken readings map back to the same surface.
-        dict.buildFromCorpus(rawTexts: ["私は皆と行く。"])
+        dict.buildFromCorpus(rawTexts: ["私は皆と行く。"], converter: converter)
         XCTAssertEqual(dict.lookupExact(reading: "わたし").first?.surface, "私")
         XCTAssertEqual(dict.lookupExact(reading: "あたし").first?.surface, "私")
         XCTAssertEqual(dict.lookupExact(reading: "わたくし").first?.surface, "私")

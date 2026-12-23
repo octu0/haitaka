@@ -74,7 +74,7 @@ var epochs = 20
 var maxTrainSamples: Int? = nil
 var batchSize = Defaults.batchSize
 var datasetPath = ""
-var englishDictPath = ""
+var mecariModelPath = ""
 var noiseBankPath = ""
 var interCTCAfter: [Int] = []
 /// With --char-ctc <kanatext vocabulary.json>: an auxiliary character CTC readout on the last layer (training only).
@@ -90,7 +90,7 @@ while argIdx < args.count {
     let arg = args[argIdx]
     switch arg {
     case "-h", "--help":
-        print("Usage: train -d <manifest.jsonl> --english-dict <cmudict> [options]")
+        print("Usage: train -d <manifest.jsonl> --mecari-model <mecari_prons.bin> [options]")
         print("Options:")
         print("  -d, --dataset <path>               Manifest (JSONL, one {\"path\", \"text\"} per line). The first -s entries are the training set, the rest are eval only [required]")
         print("  -b, --batch-size <Int>             Mini-batch size (default: 64)")
@@ -99,7 +99,7 @@ while argIdx < args.count {
         print("  -p, --parallel <Int>               Number of parallel workers (default: P-core count)")
         print("  --export-weights <path>            Output path for the trained weights")
         print("  --import-weights <path>            Initial weights (eval only with -e 0)")
-        print("  --english-dict <path>              English pronunciation dictionary (CMU format) [required]")
+        print("  --mecari-model <path>              mecari pronunciation model (mecari_prons.bin) [required]")
         print("  --noise-bank <jsonl>               Manifest of noise clips mixed in during training")
         print("  --inter-ctc <layer,...>            Also train CTC on the readout after these layers (0-based, shared readout)")
         print("  --kana-lm <path>                   Kana text, one sentence per line (kanalm output). Fused into the eval CTC beam search as an n-gram LM")
@@ -138,9 +138,9 @@ while argIdx < args.count {
             datasetPath = args[argIdx + 1]
             argIdx += 1
         }
-    case "--english-dict":
+    case "--mecari-model":
         if (argIdx + 1) < args.count {
-            englishDictPath = args[argIdx + 1]
+            mecariModelPath = args[argIdx + 1]
             argIdx += 1
         }
     case "--noise-bank":
@@ -186,15 +186,15 @@ while argIdx < args.count {
     argIdx += 1
 }
 
-if englishDictPath.isEmpty {
-    print("error: specify an English pronunciation dictionary (CMU format) with --english-dict")
+if mecariModelPath.isEmpty {
+    print("error: specify the mecari pronunciation model (mecari_prons.bin) with --mecari-model")
     exit(1)
 }
-guard let englishDict = try? EnglishPronunciations(contentsOfFile: englishDictPath) else {
-    print("error: cannot read pronunciation dictionary \(englishDictPath)")
+guard let readingConverter = try? KanjiConverter(modelPath: mecariModelPath) else {
+    print("error: cannot read the mecari pronunciation model \(mecariModelPath)")
     exit(1)
 }
-print("English dictionary: \(englishDictPath) (\(englishDict.count) words)")
+print("reading model: \(mecariModelPath)")
 var noiseBank: NoiseBank? = nil
 if noiseBankPath.isEmpty != true {
     guard let bank = try? NoiseBank(manifestPath: noiseBankPath), 0 < bank.count else {
@@ -264,9 +264,8 @@ for line in manifestContent.components(separatedBy: "\n") {
 let sampleLimit = min(maxTrainSamples ?? rawPairs.count, rawPairs.count)
 let trainTextLines = rawPairs.prefix(sampleLimit).map { $0.text }
 
-let kanjiConverter = KanjiConverter(english: englishDict)
 // Converted once on all workers; the vocabulary and the dataset both use it.
-let trainKanaLines = kanjiConverter.convertAllToHiragana(trainTextLines, workers: numWorkers)
+let trainKanaLines = readingConverter.convertAllToHiragana(trainTextLines, workers: numWorkers)
 
 var importedWeights: HawkWeights? = nil
 if let impPath = importWeightsPath {
@@ -319,7 +318,7 @@ let startTime = CFAbsoluteTimeGetCurrent()
 let dataset = SpeechDataset.lazyFromManifest(
     pairs: rawPairs.prefix(sampleLimit).map { (path: $0.path, text: $0.text) },
     workers: numWorkers,
-    english: englishDict,
+    converter: readingConverter,
     frameCountCache: Defaults.frameCountCache,
     hiragana: trainKanaLines
 )
@@ -832,7 +831,6 @@ let evalWorkers = max(1, numWorkers)
 print("eval targets: seen set \(trainEvalTarget) + unseen set \(rawPairs.count - sampleLimit)")
 let evalStartTime = Date()
 DispatchQueue.concurrentPerform(iterations: evalWorkers) { worker in
-    let converter = KanjiConverter(english: englishDict)
     let ctcDecoder = CTCDecoder(vocabulary: kanaVocabulary, languageModel: kanaLanguageModel)
     var idx = worker
     while idx < evalPairs.count {
@@ -847,7 +845,7 @@ DispatchQueue.concurrentPerform(iterations: evalWorkers) { worker in
         let features = SpeechDataset.extractFeaturesFromPCM(pcmData: pcm16k + [Float](repeating: 0.0, count: Defaults.evalTailSamples),
                                                             rmsSampleCount: pcm16k.count)
         let kana = ctcDecoder.decode(logProbs: model.logProbs(features: features)).text
-        let targetKana = converter.convertToHiragana(pair.text)
+        let targetKana = readingConverter.convertToHiragana(pair.text)
         // Kana CER is scored without punctuation so it stays comparable with models that never emit it.
         let targetKanaScored = stripPunctuation(targetKana)
         let kanaScored = stripPunctuation(kana)

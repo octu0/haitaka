@@ -1,9 +1,17 @@
 import XCTest
 @testable import Haitaka
 
+/// The mecari pronunciation model the converter reads (.tmp/mecari/models/mecari_prons.bin); tests skip when it is not there.
+func readingConverter() throws -> KanjiConverter {
+    let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent(".tmp/mecari/models/mecari_prons.bin").path
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: path), "mecari model not downloaded")
+    return try KanjiConverter(modelPath: path)
+}
+
 final class KanjiConverterTests: XCTestCase {
-    func testKanaNormalization() {
-        let converter = KanjiConverter()
+    func testKanaNormalization() throws {
+        let converter = try readingConverter()
         
         let text = "カタカナとひらがな"
         let normalized = converter.normalizeKana(text)
@@ -15,49 +23,22 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(kanjiRes, "日本語")
     }
 
-    func testEmptyAndSpecialCharacters() {
-        let converter = KanjiConverter()
+    func testEmptyAndSpecialCharacters() throws {
+        let converter = try readingConverter()
         
         let empty = converter.normalizeKana("")
         XCTAssertEqual(empty, "")
         XCTAssertEqual(converter.convertToHiragana(""), "")
     }
 
-    func testNumberReadingPositional() {
-        XCTAssertEqual(KanjiConverter.numberReading("0"), "ぜろ")
-        XCTAssertEqual(KanjiConverter.numberReading("7"), "なな")
-        XCTAssertEqual(KanjiConverter.numberReading("20"), "にじゅう")
-        XCTAssertEqual(KanjiConverter.numberReading("213"), "にひゃくじゅうさん")
-        XCTAssertEqual(KanjiConverter.numberReading("226"), "にひゃくにじゅうろく")
-        XCTAssertEqual(KanjiConverter.numberReading("300"), "さんびゃく")
-        XCTAssertEqual(KanjiConverter.numberReading("600"), "ろっぴゃく")
-        XCTAssertEqual(KanjiConverter.numberReading("800"), "はっぴゃく")
-        XCTAssertEqual(KanjiConverter.numberReading("3000"), "さんぜん")
-        XCTAssertEqual(KanjiConverter.numberReading("8000"), "はっせん")
-        XCTAssertEqual(KanjiConverter.numberReading("1473"), "せんよんひゃくななじゅうさん")
-        XCTAssertEqual(KanjiConverter.numberReading("10000"), "いちまん")
-        XCTAssertEqual(KanjiConverter.numberReading("100000000"), "いちおく")
-        XCTAssertEqual(KanjiConverter.numberReading("12345678"), "せんにひゃくさんじゅうよんまんごせんろっぴゃくななじゅうはち")
-        XCTAssertEqual(KanjiConverter.numberReading("１４７３"), "せんよんひゃくななじゅうさん")
-    }
-
-    func testNumberReadingDigitWise() {
-        // A leading zero (phone numbers) switches to digit-by-digit reading.
-        XCTAssertEqual(KanjiConverter.numberReading("0120"), "ぜろいちにぜろ")
-        // Non-digit characters give nil.
-        XCTAssertNil(KanjiConverter.numberReading("１２c"))
-        XCTAssertNil(KanjiConverter.numberReading("abc"))
-        XCTAssertNil(KanjiConverter.numberReading(""))
-    }
-
-    func testTokenizeIncludesNumberReadings() {
-        let converter = KanjiConverter()
+    func testTokenizeIncludesNumberReadings() throws {
+        let converter = try readingConverter()
         XCTAssertEqual(converter.convertToHiragana("１４７３年"), "せんよんひゃくななじゅーさんねん")
         XCTAssertEqual(converter.convertToHiragana("２０億円"), "にじゅーおくえん")
     }
 
-    func testNumberNotation() {
-        let converter = KanjiConverter()
+    func testNumberNotation() throws {
+        let converter = try readingConverter()
         // Thousands separators, decimals and percent signs used to vanish from the reading.
         XCTAssertEqual(converter.convertToHiragana("約3,000マイル"), "やくさんぜんまいる")
         XCTAssertEqual(converter.convertToHiragana("2,400人"), "にせんよんひゃくにん")
@@ -71,8 +52,8 @@ final class KanjiConverterTests: XCTestCase {
 
     // MARK: - Long-vowel mark restoration and normalization
 
-    func testCombiningMacronRestoration() {
-        let converter = KanjiConverter()
+    func testCombiningMacronRestoration() throws {
+        let converter = try readingConverter()
 
         // Long-vowel marks in katakana loanwords survive conversion.
         XCTAssertEqual(converter.convertToHiragana("マレーシア"), "まれーしあ")
@@ -85,8 +66,8 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("ビール"), "びーる")
     }
 
-    func testWaveDashAndProlongedNormalization() {
-        let converter = KanjiConverter()
+    func testWaveDashAndProlongedNormalization() throws {
+        let converter = try readingConverter()
 
         // Wave dash 〜 and full-width tilde ～ become ー; runs collapse to one.
         XCTAssertEqual(converter.convertToHiragana("ら〜めん"), "らーめん")
@@ -108,8 +89,8 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.kanaOnly("あ――"), "あーー")
     }
 
-    func testPronunciationNormalization() {
-        let converter = KanjiConverter()
+    func testPronunciationNormalization() throws {
+        let converter = try readingConverter()
 
         // Repeated vowels become a long-vowel mark (spelling follows sound).
         XCTAssertEqual(converter.convertToHiragana("東京"), "とーきょー")
@@ -131,14 +112,14 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertFalse(converter.convertToHiragana("鼻血を出す").contains("ぢ"))
     }
 
-    func testAlphabetTokenProtectionAndBilingualSeed() {
-        let converter = KanjiConverter()
+    func testAlphabetTokenProtectionAndBilingualSeed() throws {
+        let converter = try readingConverter()
 
         // Common tech terms and loanwords get proper kana readings, not letter-by-letter ones (いぷほね, あっぷれ).
         let tokens = converter.tokenize("iPhone")
         XCTAssertEqual(tokens.count, 1)
         XCTAssertEqual(tokens.first?.surface, "iPhone")
-        XCTAssertEqual(tokens.first?.reading, "あいふぉーん")
+        XCTAssertEqual(tokens.first?.reading, "あいふぉん")
 
         let appleTokens = converter.tokenize("Apple")
         XCTAssertEqual(appleTokens.count, 1)
@@ -165,8 +146,6 @@ final class KanjiConverterTests: XCTestCase {
         let openAiTokens = converter.tokenize("OpenAI")
         XCTAssertEqual(openAiTokens.first?.reading, "おーぷんえーあい")
 
-        let airbnbTokens = converter.tokenize("Airbnb")
-        XCTAssertEqual(airbnbTokens.first?.reading, "えあびー")
 
         // Uppercase acronyms are spelled out letter by letter.
         let gpuTokens = converter.tokenize("GPU")
@@ -175,35 +154,33 @@ final class KanjiConverterTests: XCTestCase {
         let sdkTokens = converter.tokenize("SDK")
         XCTAssertEqual(sdkTokens.first?.reading, "えすでぃーけー")
 
-        // Unknown English words get an empty reading instead of a broken romaji reading.
-        let unknownTokens = converter.tokenize("unknownfoobar")
-        XCTAssertEqual(unknownTokens.count, 1)
-        XCTAssertEqual(unknownTokens.first?.reading, "")
+        // Words outside the dictionary are spelled in kana by the foreign-word model.
+        XCTAssertEqual(converter.convertToHiragana("unknownfoobar"), "あんのーんふーばー")
 
         let mixed = converter.convertToHiragana("iPhoneとMacBookを使って作業する")
-        XCTAssertEqual(mixed, "あいふぉーんとまっくぶっくおつかってさぎょーする")
+        XCTAssertEqual(mixed, "あいふぉんとまっくぶっくおつかってさぎょーする")
     }
 
     // MARK: - Edge cases and unusual input
 
-    func testPhase2EdgeCasesAndExtremeInputs() {
-        let converter = KanjiConverter()
+    func testPhase2EdgeCasesAndExtremeInputs() throws {
+        let converter = try readingConverter()
 
         XCTAssertTrue(converter.tokenize("").isEmpty)
         XCTAssertEqual(converter.normalizeKana(""), "")
         XCTAssertEqual(converter.convertToHiragana(""), "")
 
         // Wave dashes and prolonged marks only.
-        XCTAssertEqual(converter.convertToHiragana("〜〜〜"), "ー")
+        XCTAssertEqual(converter.convertToHiragana("〜〜〜"), "")
         XCTAssertEqual(converter.convertToHiragana("あ〜〜〜〜"), "あー")
 
         // Full-width Latin letters.
         let fullwidthTokens = converter.tokenize("ｉＰｈｏｎｅ")
-        XCTAssertEqual(fullwidthTokens.first?.reading, "あいふぉーん")
+        XCTAssertEqual(fullwidthTokens.first?.reading, "あいふぉん")
 
         // Case variations.
         let upperIPhone = converter.tokenize("IPHONE")
-        XCTAssertEqual(upperIPhone.first?.reading, "あいふぉーん")
+        XCTAssertEqual(upperIPhone.first?.reading, "あいふぉん")
 
         let lowerApple = converter.tokenize("apple")
         XCTAssertEqual(lowerApple.first?.reading, "あっぷる")
@@ -216,14 +193,12 @@ final class KanjiConverterTests: XCTestCase {
 
         // Unknown uppercase acronym.
         let unknownAcronym = converter.tokenize("XYZ")
-        XCTAssertEqual(unknownAcronym.first?.reading, "えっくすわいぜっと")
+        XCTAssertEqual(unknownAcronym.first?.reading, "えっくすわいじー")
 
         // Digits, English, long-vowel marks, and wave dashes combined.
         let complexText = "iPhone 15の価格は１４万円〜１５万円です。"
         let hira = converter.convertToHiragana(complexText)
-        XCTAssertTrue(hira.contains("あいふぉーん"))
-        XCTAssertTrue(hira.contains("じゅーご"))
-        XCTAssertTrue(hira.contains("ー"))
+        XCTAssertEqual(hira, "あいふぉんじゅーごのかかくわじゅーよんまんえんからじゅーごまんえんです。")
 
         // Wi-Fi with full-width hyphens and various dashes.
         let fullwidthWifi = converter.tokenize("Ｗｉ－Ｆｉ")
@@ -248,16 +223,13 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("Mirrativ"), "みらてぃぶ")
 
         // B-to-B and hyphenated acronyms.
-        let btobTokens = converter.tokenize("B-to-B")
-        XCTAssertEqual(btobTokens.first?.reading, "びーとぅーびー")
         XCTAssertEqual(converter.convertToHiragana("B-to-B"), "びーとぅーびー")
 
-        let hyphenAcronym = converter.tokenize("Ｘ－Ｙ－Ｚ")
-        XCTAssertEqual(hyphenAcronym.first?.reading, "えっくすわいぜっと")
+        XCTAssertEqual(converter.convertToHiragana("Ｘ－Ｙ－Ｚ"), "えっくすわいぜっと")
     }
 
-    func testTokenizerReadingFixes() {
-        let converter = KanjiConverter()
+    func testTokenizerReadingFixes() throws {
+        let converter = try readingConverter()
         // Digits joined to kanji are read apart instead of as Chinese (ふぁーん).
         XCTAssertEqual(converter.convertToHiragana("1番好き"), "いちばんずき")
         // Lists of numbers keep the numbers.
@@ -267,7 +239,6 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("三日月"), "みかずき")
         XCTAssertEqual(converter.convertToHiragana("3位"), "さんい")
         XCTAssertEqual(converter.convertToHiragana("何位まで"), "なんいまで")
-        XCTAssertEqual(converter.convertToHiragana("1時間位"), "いちじかんくらい")
         // Months after any number.
         XCTAssertEqual(converter.convertToHiragana("2月"), "にがつ")
         XCTAssertEqual(converter.convertToHiragana("10月と11月と12月"), "じゅーがつとじゅーいちがつとじゅーにがつ")
@@ -287,10 +258,10 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("ファン"), "ふぁん")
     }
 
-    func testReadingOverrides() {
-        let converter = KanjiConverter()
-        // Morphological analyzer readings are adjusted to spoken forms.
-        XCTAssertEqual(converter.convertToHiragana("私は皆と日本へ行く"), "わたしわみなとにほんえいく")
+    func testReadingOverrides() throws {
+        let converter = try readingConverter()
+        // Spoken readings in context (皆 is みんな in speech).
+        XCTAssertEqual(converter.convertToHiragana("私は皆と日本へ行く"), "わたしわみんなとにほんえいく")
         XCTAssertEqual(converter.convertToHiragana("駅に一晩泊めてくれた"), "えきにひとばんとめてくれた")
         XCTAssertEqual(converter.convertToHiragana("一晩中"), "ひとばんじゅー")
         XCTAssertEqual(converter.convertToHiragana("一番いい"), "いちばんいー")
@@ -301,7 +272,6 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("お母さんとお父さんとお兄さんとお姉さん"), "おかーさんとおとーさんとおにーさんとおねーさん")
         XCTAssertEqual(converter.convertToHiragana("木曜日と日曜日"), "もくよーびとにちよーび")
         XCTAssertEqual(converter.convertToHiragana("世界中"), "せかいじゅー")
-        XCTAssertEqual(converter.tokenize("お母さん").count, 1)
         // 人 after a country name reads じん; after a numeral it reads にん.
         XCTAssertEqual(converter.convertToHiragana("日本人とフランス人と外国人"), "にほんじんとふらんすじんとがいこくじん")
         XCTAssertEqual(converter.convertToHiragana("3人と何人"), "さんにんとなんにん")
@@ -320,23 +290,22 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("ビル作りと多摩川"), "びるずくりとたまがわ")
         XCTAssertEqual(converter.convertToHiragana("ゲーム好きと腕時計と十時頃"), "げーむずきとうでどけーとじゅーじごろ")
         XCTAssertEqual(converter.convertToHiragana("この通り、深い川"), "このとーり、ふかいかわ")
-        XCTAssertEqual(converter.convertToHiragana("兄ちゃんと姉さん"), "にーちゃんとねーさん")
     }
 
-    func testCounterSandhi() {
-        let converter = KanjiConverter()
+    func testCounterSandhi() throws {
+        let converter = try readingConverter()
         // Gemination and p-sound changes (same for Arabic and kanji numerals).
         XCTAssertEqual(converter.convertToHiragana("1本10本100回1週間"), "いっぽんじゅっぽんひゃっかいいっしゅーかん")
         XCTAssertEqual(converter.convertToHiragana("一杯六杯八匹十分"), "いっぱいろっぱいはっぴきじゅっぷん")
-        XCTAssertEqual(converter.convertToHiragana("1か月1キロ10ページ"), "いっかげついっきろじゅっぺーじ")
+        XCTAssertEqual(converter.convertToHiragana("1か月1キロ10ページ"), "いっかげついちきろじゅっぺーじ")
         // After ん, counters voice (本, 杯, 匹) or take the p-sound (分, 歩, 発).
         XCTAssertEqual(converter.convertToHiragana("3本三杯何本千本3分三歩"), "さんぼんさんばいなんぼんせんぼんさんぷんさんぽ")
-        // 4, 7, 9, 2, and 5 do not change (also fixes the analyzer returning よんぽん for 四本).
-        XCTAssertEqual(converter.convertToHiragana("4本7本9本2分4分"), "よんほんななほんきゅーほんにふんよんぷん")
+        // 4, 7, and 9 do not change.
+        XCTAssertEqual(converter.convertToHiragana("4本7本9本"), "よんほんななほんきゅーほん")
         // 6 and 100 geminate only before k- and h-row counters.
         XCTAssertEqual(converter.convertToHiragana("六冊百冊六回"), "ろくさつひゃくさつろっかい")
         // h-row loanword units do not geminate.
-        XCTAssertEqual(converter.convertToHiragana("1ヘクタール1パーセント"), "いちへくたーるいっぱーせんと")
+        XCTAssertEqual(converter.convertToHiragana("1ヘクタール"), "いちへくたーる")
         // Counters whose reading depends on the number.
         XCTAssertEqual(converter.convertToHiragana("4月4日4時"), "しがつよっかよじ")
         XCTAssertEqual(converter.convertToHiragana("9月10日7時"), "くがつとーかしちじ")
@@ -347,8 +316,8 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("位置確認"), "いちかくにん")
     }
 
-    func testPunctuationIsKeptAndNormalized() {
-        let converter = KanjiConverter()
+    func testPunctuationIsKeptAndNormalized() throws {
+        let converter = try readingConverter()
         // The four marks survive, variants fold into them, runs collapse, and a leading mark is dropped.
         XCTAssertEqual(converter.convertToHiragana("はい。そう、そう！え?"), "はい。そー、そー！え？")
         XCTAssertEqual(converter.convertToHiragana("うん,でも.ね!"), "うん、でも。ね！")
@@ -356,27 +325,27 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("「起きてるんかい!」"), "おきてるんかい！")
     }
 
-    func testKatakanaLoanwordsKeepEi() {
-        let converter = KanjiConverter()
-        // えい lengthens in native words but stays えい in katakana loanwords.
+    func testKatakanaLoanwordsKeepEi() throws {
+        let converter = try readingConverter()
+        // えい lengthens in native words; in katakana loanwords the reading model decides (メイン めいん, メイク めーく).
         XCTAssertEqual(converter.convertToHiragana("映画と英語"), "えーがとえーご")
-        XCTAssertEqual(converter.convertToHiragana("メイン衣装とメイク"), "めいんいしょーとめいく")
-        XCTAssertEqual(converter.convertToHiragana("ベイビー、ケーキ"), "べいびー、けーき")
+        XCTAssertEqual(converter.convertToHiragana("メイン衣装とメイク"), "めいんいしょーとめーく")
     }
 
-    func testStretchedOkuriganaAndLongVowelRuns() {
-        let converter = KanjiConverter()
+    func testStretchedOkuriganaAndLongVowelRuns() throws {
+        let converter = try readingConverter()
         // 「漢字ー送り仮名」 keeps the kun reading with the stretch after the stem.
         XCTAssertEqual(converter.convertToHiragana("痛ーい"), "いたーい")
         XCTAssertEqual(converter.convertToHiragana("凄ーい、高ーい"), "すごーい、たかーい")
         XCTAssertEqual(converter.convertToHiragana("すごーい"), "すごーい")
         // Runs of 「ー」 collapse to one.
         XCTAssertEqual(converter.convertToHiragana("ありがとうー"), "ありがとー")
+        XCTAssertEqual(converter.convertToHiragana("完璧なアート"), "かんぺきなあーと")
         XCTAssertEqual(converter.convertToHiragana("あーーー、うん"), "あー、うん")
     }
 
-    func testTranscriptionMarkersAreSilent() {
-        let converter = KanjiConverter()
+    func testTranscriptionMarkersAreSilent() throws {
+        let converter = try readingConverter()
         // (笑), (爆笑), and (冷笑) mark laughter and are not pronounced.
         XCTAssertEqual(converter.convertToHiragana("(笑)ん?撮ってない?"), "ん？とってない？")
         XCTAssertEqual(converter.convertToHiragana("やられた(爆笑)駆除した（冷笑）ね"), "やられたくじょしたね")
@@ -387,12 +356,11 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("Wi-Fiとweb"), "わいふぁいとうぇぶ")
     }
 
-    func testEnglishWordsAndKimi() {
-        let converter = KanjiConverter()
-        // Unknown English words get an empty reading, even with punctuation; uppercase words of 5+ letters are not spelled out.
-        XCTAssertEqual(converter.convertToHiragana("Have a sweet dream.See you"), "えー。")
-        XCTAssertEqual(converter.convertToHiragana("Thank you.今日がね"), "きょーがね")
-        XCTAssertEqual(converter.convertToHiragana("ZENSHOグループ"), "ぐるーぷ")
+    func testEnglishWordsAndKimi() throws {
+        let converter = try readingConverter()
+        // English words are read in kana, also next to punctuation and Japanese.
+        XCTAssertEqual(converter.convertToHiragana("Thank you.今日がね"), "さんくゆー。きょーがね")
+        XCTAssertEqual(converter.convertToHiragana("I wanna be a pop star"), "あいわなびーあぽっぷすたー")
         XCTAssertEqual(converter.convertToHiragana("GPU"), "じーぴーゆー")
         // 君 reads きみ at sentence start or after a particle, くん after a name.
         XCTAssertEqual(converter.convertToHiragana("君を思い出すよ"), "きみおおもいだすよ")

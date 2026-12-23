@@ -14,7 +14,7 @@ setbuf(stdout, nil)
 //          alignment with the acoustic model, so segments with outlying characters/second are
 //          reported for review.
 //
-// Usage: segment -i <audio.wav> -t <transcript.srt | .txt | string> -o <output dir> --english-dict <cmudict> [--max-seconds 15]
+// Usage: segment -i <audio.wav> -t <transcript.srt | .txt | string> -o <output dir> --mecari-model <mecari_prons.bin> [--max-seconds 15]
 //        Writes {"path","text"} JSONL to stdout.
 
 /// Max silence (seconds) merged into one utterance.
@@ -30,7 +30,7 @@ let sampleRate: Float = 16000.0
 var wavPath = ""
 var textArg = ""
 var outDir = ""
-var englishDictPath = ""
+var mecariModelPath = ""
 var argIdx = 1
 let args = CommandLine.arguments
 while argIdx < args.count {
@@ -50,9 +50,9 @@ while argIdx < args.count {
             outDir = args[argIdx + 1]
             argIdx += 1
         }
-    case "--english-dict":
+    case "--mecari-model":
         if (argIdx + 1) < args.count {
-            englishDictPath = args[argIdx + 1]
+            mecariModelPath = args[argIdx + 1]
             argIdx += 1
         }
     case "--max-seconds":
@@ -72,12 +72,12 @@ func warn(_ message: String) {
     FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
 }
 
-if wavPath.isEmpty || textArg.isEmpty || outDir.isEmpty || englishDictPath.isEmpty {
-    warn("Usage: segment -i <audio.wav> -t <transcript> -o <output-dir> --english-dict <cmudict> [--max-seconds 15]")
+if wavPath.isEmpty || textArg.isEmpty || outDir.isEmpty || mecariModelPath.isEmpty {
+    warn("Usage: segment -i <audio.wav> -t <transcript> -o <output-dir> --mecari-model <mecari_prons.bin> [--max-seconds 15]")
     exit(1)
 }
-guard let englishDict = try? EnglishPronunciations(contentsOfFile: englishDictPath) else {
-    warn("Error: cannot read pronunciation dictionary \(englishDictPath).")
+guard let converter = try? KanjiConverter(modelPath: mecariModelPath) else {
+    warn("Error: cannot read the mecari pronunciation model \(mecariModelPath).")
     exit(1)
 }
 
@@ -97,7 +97,6 @@ guard let wav = SpeechDataset.loadWavFile(path: wavPath) else {
 }
 let pcm = SpeechDataset.resampleTo16k(pcmData: wav.pcmData, sampleRate: wav.sampleRate)
 let totalSeconds = Float(pcm.count) / sampleRate
-let converter = KanjiConverter(english: englishDict)
 let chunker = SpeechChunker(
     mergeGapSeconds: mergeGapSeconds,
     minSegmentSeconds: minSegmentSeconds,

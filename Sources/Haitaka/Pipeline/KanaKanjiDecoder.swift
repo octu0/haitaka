@@ -181,7 +181,7 @@ public final class KanaKanjiDictionary: @unchecked Sendable {
     /// Surfaces and readings come from the same tokenization; readings estimated separately would
     /// not match the kana the acoustic model emits. Texts are tokenized in parallel blocks of `tokenizeBlock`, then
     /// counted in their original order, so the result does not depend on `workers`.
-    public func buildFromCorpus(rawTexts: [String], converter: KanjiConverter = KanjiConverter(),
+    public func buildFromCorpus(rawTexts: [String], converter: KanjiConverter,
                                 workers: Int = ProcessInfo.processInfo.activeProcessorCount) {
         var commaFollows: [String: Int] = [:]
         var wordOccurrences: [String: Int] = [:]

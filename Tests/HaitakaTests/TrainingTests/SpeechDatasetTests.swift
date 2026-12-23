@@ -122,7 +122,7 @@ final class SpeechDatasetTests: XCTestCase {
 
     /// Converting in parallel keeps the order and matches one-by-one conversion, and the dataset takes given kana.
     func testParallelKanaConversionAndGivenKana() throws {
-        let converter = KanjiConverter()
+        let converter = try readingConverter()
         let texts = ["今日は良い天気ですね。", "私は皆と行く。", "3,000円です", "あ", "", "人工知能の技術"]
         XCTAssertEqual(converter.convertAllToHiragana(texts, workers: 3), texts.map { converter.convertToHiragana($0) })
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("givenkana_\(UUID().uuidString)")

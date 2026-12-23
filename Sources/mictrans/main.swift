@@ -14,6 +14,7 @@ setbuf(stdout, nil)
 
 var weightsPath = ""
 var corpusPath = ""
+var mecariModelPath = ""    // mecari pronunciation model (mecari_prons.bin), needed with -d
 var kanaLMPath = ""
 var silenceSeconds = 0.6      // Silence length that ends an utterance
 var minSpeechSeconds = 0.3    // Shorter voiced runs are discarded as noise
@@ -42,6 +43,11 @@ while argIdx < args.count {
     case "--kana-lm":
         if (argIdx + 1) < args.count {
             kanaLMPath = args[argIdx + 1]
+            argIdx += 1
+        }
+    case "--mecari-model":
+        if (argIdx + 1) < args.count {
+            mecariModelPath = args[argIdx + 1]
             argIdx += 1
         }
     case "--silence":
@@ -78,6 +84,7 @@ while argIdx < args.count {
           --mic <index|name> Input device to use (default: the system default device)
           --silence <sec>    Silence length that ends an utterance (default 0.6)
           --kana-lm <path>   Kana text, one sentence per line (kanalm output); adds an n-gram LM to the CTC beam search
+          --mecari-model <path>  mecari pronunciation model (mecari_prons.bin) that reads the -d sentences [required with -d]
           --kana             Also show the raw kana (first-stage output)
           --meter            Show the input level and VAD decision
           --wav <audio.wav>  Stream a WAV file in 10 ms blocks instead of the microphone (for testing)
@@ -321,9 +328,13 @@ if corpusPath.isEmpty != true {
         print("Error: cannot read text: \(corpusPath)")
         exit(1)
     }
+    guard let converter = try? KanjiConverter(modelPath: mecariModelPath) else {
+        print("Error: -d needs the mecari pronunciation model (--mecari-model <mecari_prons.bin>): \(mecariModelPath)")
+        exit(1)
+    }
     kanaKanjiDict.buildFromCorpus(rawTexts: corpusContent.components(separatedBy: "\n")
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { $0.isEmpty != true })
+        .filter { $0.isEmpty != true }, converter: converter)
 }
 
 let network = HawkNetwork(weights: weights)

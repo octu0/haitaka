@@ -9,11 +9,11 @@ import MLXOptimizers
 // a decoder (the kanatext decoder without its kana encoder) writes the utterance one character at a time, attending to
 // the adapter output pooled over 2 frames with sinusoidal positions.
 //   kanatext charjoint --acoustic <weights.safetensors> --init <kanatext dir> --adapter <charctc dir> --out <dir>
-//                      [-e epochs] [--weights <charjoint dir>] [--tune-layers N --english-dict <cmudict>] [--noise-bank <jsonl>]
+//                      [-e epochs] [--weights <charjoint dir>] [--tune-layers N --mecari-model <mecari_prons.bin>] [--noise-bank <jsonl>]
 //                      [--eval <manifest.jsonl>]... [<train manifest.jsonl>]
 // --tune-layers trains the acoustic model's top N layers too (at `acousticRate`, keeping its kana CTC loss). Each saved
 // directory also holds the acoustic model (acoustic.safetensors), so with the character LM text (char_lm*.txt) it is a
-// model directory for transcribe. With --english-dict, evaluation also reports the
+// model directory for transcribe. With --mecari-model, evaluation also reports the
 // acoustic model's greedy kana CER.
 // The adapter starts from a charctc run, the decoder from the kanatext decoder (its frame attention from zero, so it
 // starts as the kanatext language model). Evaluation decodes greedily, the decoder stopping at eos, after twice the
@@ -122,11 +122,11 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
     print("charjoint: \(parameterCount) parameters, \(loaded.count) of \(current.count) arrays from \(adapterDir) and \(initDir); acoustic \(acousticPath) (\(acoustic.modelDim) wide, top \(tuneLayers) layers trained); CTC weight \(CharJointDefaults.ctcWeight)")
     let kanaVocabulary = weights.vocabulary
     var converter: KanjiConverter? = nil
-    if let dictPath = options["--english-dict"]?.first, let english = try? EnglishPronunciations(contentsOfFile: dictPath) {
-        converter = KanjiConverter(english: english)
+    if let dictPath = options["--mecari-model"]?.first, let model = try? KanjiConverter(modelPath: dictPath) {
+        converter = model
     }
     if 0 < tuneLayers && converter == nil {
-        fail("kanatext charjoint: --tune-layers needs --english-dict <cmudict> for the kana targets")
+        fail("kanatext charjoint: --tune-layers needs --mecari-model <mecari_prons.bin> for the kana targets")
     }
 
     func inputs(_ features: MLXArray, _ counts: [Int]) -> (MLXArray, MLXArray, MLXArray) {
