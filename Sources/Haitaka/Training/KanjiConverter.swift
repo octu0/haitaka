@@ -111,7 +111,7 @@ public struct KanjiConverter: Sendable {
         "良い": ["よい": "いー"],
     ]
 
-    /// Readings mecari gets wrong, decided by ear: surface -> (reading -> heard reading), all pronunciation kana.
+    /// Readings mecari gets wrong, decided in the label UI: surface -> (reading -> right reading), all pronunciation kana.
     /// label-errata's apply_readings.py rewrites this table from .tmp/labelclean/reading_rules.tsv.
     static let reviewedReadings: [String: [String: String]] = [
         "後": ["のち": "あと"],
