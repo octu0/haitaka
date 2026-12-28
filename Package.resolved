@@ -1,6 +1,15 @@
 {
-  "originHash" : "e89cf224a499584436607ca7417f97803314eda5be67dd3cfc241dceb2182467",
+  "originHash" : "9314876cdab996f877f3a26bf92ed3a8f9e986326bcf34cf0d6c2cb2bb60e9ac",
   "pins" : [
+    {
+      "identity" : "mecari.swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/octu0/Mecari.swift.git",
+      "state" : {
+        "revision" : "d24bd351c9a0d40f375500a8ef8ad3bc121aa09c",
+        "version" : "2026.1226.1"
+      }
+    },
     {
       "identity" : "mlx-swift",
       "kind" : "remoteSourceControl",

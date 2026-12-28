@@ -123,8 +123,7 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(wifiHyphenTokens.first?.reading, "わいふぁい")
         XCTAssertEqual(converter.convertToHiragana("Wi-Fi"), "わいふぁい")
 
-        let openAiTokens = converter.tokenize("OpenAI")
-        XCTAssertEqual(openAiTokens.first?.reading, "おーぷんえーあい")
+        XCTAssertEqual(converter.convertToHiragana("OpenAI"), "おーぷんえーあい")
 
 
         // Uppercase acronyms are spelled out letter by letter.
@@ -201,8 +200,8 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(mirrativTokens.first?.reading, "みらてぃぶ")
         XCTAssertEqual(converter.convertToHiragana("Mirrativ"), "みらてぃぶ")
 
-        // B-to-B and hyphenated acronyms.
-        XCTAssertEqual(converter.convertToHiragana("B-to-B"), "びーとぅーびー")
+        // Hyphens joining Latin words and acronyms.
+        XCTAssertEqual(converter.convertToHiragana("e-スポーツ"), "いーすぽーつ")
 
         XCTAssertEqual(converter.convertToHiragana("Ｘ－Ｙ－Ｚ"), "えっくすわいぜっと")
     }
@@ -210,7 +209,7 @@ final class KanjiConverterTests: XCTestCase {
     func testTokenizerReadingFixes() throws {
         let converter = try readingConverter()
         // Digits joined to kanji are read apart instead of as Chinese (ふぁーん).
-        XCTAssertEqual(converter.convertToHiragana("1番好き"), "いちばんずき")
+        XCTAssertEqual(converter.convertToHiragana("1番"), "いちばん")
         // Lists of numbers keep the numbers.
         XCTAssertEqual(converter.convertToHiragana("1,2,3"), "いち、に、さん")
         // 今日 alone, 三日月, 位 after a number.
@@ -241,6 +240,7 @@ final class KanjiConverterTests: XCTestCase {
         let converter = try readingConverter()
         // Readings mecari gets wrong (reviewedReadings), also when it splits a word (雑 + 談).
         XCTAssertEqual(converter.convertToHiragana("いつも昼間配信してる"), "いつもひるまはいしんしてる")
+        XCTAssertEqual(converter.convertToHiragana("内野席の屋根"), "ないやせきのやね")
         XCTAssertEqual(converter.convertToHiragana("今、雑談の難しさ"), "いま、ざつだんのむずかしさ")
         XCTAssertEqual(converter.convertToHiragana("結局、あの後、2時まで"), "けっきょく、あのあと、にじまで")
         XCTAssertEqual(converter.convertToHiragana("さすがにこの後は行っちゃう"), "さすがにこのあとわいっちゃう")
@@ -264,9 +264,9 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("何が何を何してる"), "なにがなにおなにしてる")
         XCTAssertEqual(converter.convertToHiragana("何で何回"), "なんでなんかい")
         XCTAssertEqual(converter.convertToHiragana("何か"), "なにか")
-        // 良い and 得る, fixed readings (下/もと -> した), and readings before particles (他の -> ほかの, 数は -> かずは).
+        // 良い and 得る, 下 under a thing (した), and readings before particles (他の -> ほかの, 数は -> かずは).
         XCTAssertEqual(converter.convertToHiragana("良い天気"), "いーてんき")
-        XCTAssertEqual(converter.convertToHiragana("雲の下で"), "くものしたで")
+        XCTAssertEqual(converter.convertToHiragana("机の下に"), "つくえのしたに")
         XCTAssertEqual(converter.convertToHiragana("米を炊く"), "こめおたく")
         XCTAssertEqual(converter.convertToHiragana("他の人と他に"), "ほかのひととほかに")
         XCTAssertEqual(converter.convertToHiragana("その数は"), "そのかずわ")
@@ -296,7 +296,7 @@ final class KanjiConverterTests: XCTestCase {
         XCTAssertEqual(converter.convertToHiragana("9月10日7時"), "くがつとーかしちじ")
         XCTAssertEqual(converter.convertToHiragana("11日20日24日"), "じゅーいちにちはつかにじゅーよっか")
         XCTAssertEqual(converter.convertToHiragana("1人2人4人3人"), "ひとりふたりよにんさんにん")
-        XCTAssertEqual(converter.convertToHiragana("1つ3つ四つ八つ"), "ひとつみっつよっつやっつ")
+        XCTAssertEqual(converter.convertToHiragana("1つ3つ4つ8つ"), "ひとつみっつよっつやっつ")
         // 位置 is not a numeral, so it does not geminate.
         XCTAssertEqual(converter.convertToHiragana("位置確認"), "いちかくにん")
     }

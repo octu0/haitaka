@@ -3,7 +3,7 @@ import Mecari
 
 /// Tokenizes Japanese text and converts it into pronunciation kana (hiragana) used as training targets.
 ///
-/// Words and their spoken readings come from the mecari pronunciation model (Sources/Mecari), which reads numbers,
+/// Words and their spoken readings come from the mecari pronunciation model (Mecari.swift), which reads numbers,
 /// money, counters with their sound changes, and Latin-script words in context. Only label policy is applied on top.
 public struct KanjiConverter: Sendable {
     let analyzer: MecariAnalyzer
@@ -38,18 +38,25 @@ public struct KanjiConverter: Sendable {
         }
     }
 
-    /// Normalizes dashes used as stretch marks (あ――, え——) to the long-vowel mark 「ー」, which the reading model would
-    /// otherwise drop. Wave dashes and tildes are left to it, as it reads them as a stretch (ら〜めん) or a range
-    /// (1〜2時間 から); dashes after a Latin letter or a digit join words (Wi–Fi, Ｂ－ｔｏ－Ｂ) and are left as well.
+    /// Normalizes dashes used as stretch marks (あ――, え——) and wave dashes or tildes after kana (ら〜めん) to the
+    /// long-vowel mark 「ー」, which the reading model would otherwise drop or read as a pause. Other wave dashes are
+    /// left to it, as it reads them as a range (1〜2時間 から); dashes after a Latin letter or a digit join words
+    /// (Wi–Fi, Ｂ－ｔｏ－Ｂ) and are left as well.
     static func normalizeDashes(_ text: String) -> String {
         var result = ""
         result.reserveCapacity(text.count)
         var previous: UInt32 = 0
         for scalar in text.unicodeScalars {
             let joinsWords = isLatinLetterOrDigit(previous)
+            let stretchesKana = isKana(previous)
             previous = scalar.value
             if isDash(scalar.value) && joinsWords != true {
                 result.append("ー")
+                continue
+            }
+            if isWaveDash(scalar.value) && stretchesKana {
+                result.append("ー")
+                previous = 0x30FC
                 continue
             }
             result.unicodeScalars.append(scalar)
@@ -59,6 +66,15 @@ public struct KanjiConverter: Sendable {
 
     static func isDash(_ val: UInt32) -> Bool {
         val == 0x2013 || val == 0x2014 || val == 0x2015 || val == 0x2500 || val == 0xFF0D
+    }
+
+    static func isWaveDash(_ val: UInt32) -> Bool {
+        val == 0x301C || val == 0xFF5E
+    }
+
+    /// Hiragana and katakana, the long-vowel mark included.
+    static func isKana(_ val: UInt32) -> Bool {
+        0x3041 <= val && val <= 0x30FC
     }
 
     static func isLatinLetterOrDigit(_ val: UInt32) -> Bool {
@@ -114,6 +130,7 @@ public struct KanjiConverter: Sendable {
     /// Readings mecari gets wrong, decided in the label UI: surface -> (reading -> right reading), all pronunciation kana.
     /// label-errata's apply_readings.py rewrites this table from .tmp/labelclean/reading_rules.tsv.
     static let reviewedReadings: [String: [String: String]] = [
+        "内野": ["うちの": "ないや"],
         "後": ["のち": "あと"],
         "昼間": ["ちゅーかん": "ひるま"],
         "雑": ["ぞー": "ざつ"],
@@ -174,7 +191,7 @@ public struct KanjiConverter: Sendable {
         let clean = Self.removeLaughAnnotations(Self.normalizeDashes(text))
         var tokens: [Token] = []
         for t in analyzer.analyze(clean) {
-            let reading = t.reading
+            let reading = t.reading()
             if reading.isEmpty {
                 // Pauses (sil-m, sil-s) and unread symbols: keep the punctuation marks the surface carries.
                 tokens.append(Token(surface: t.surface, reading: String(Self.kanaOnly(t.surface).filter { Self.punctuation.contains($0) })))

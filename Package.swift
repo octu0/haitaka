@@ -8,7 +8,6 @@ let package = Package(
     ],
     products: [
         .library(name: "Haitaka", targets: ["Haitaka"]),
-        .library(name: "Mecari", targets: ["Mecari"]),
         .executable(name: "train", targets: ["train"]),
         .executable(name: "transcribe", targets: ["transcribe"]),
         .executable(name: "mictrans", targets: ["mictrans"]),
@@ -22,21 +21,21 @@ let package = Package(
         .executable(name: "HaitakaLabelUI", targets: ["HaitakaLabelUI"])
     ],
     dependencies: [
-        .package(url: "https://github.com/ml-explore/mlx-swift.git", from: "0.21.0")
+        .package(url: "https://github.com/ml-explore/mlx-swift.git", from: "0.21.0"),
+        // Japanese pronunciation prediction (Swift port of google/mecari). Models: make mecari-models
+        .package(url: "https://github.com/octu0/Mecari.swift.git", from: "2026.1226.1")
     ],
     targets: [
         .target(
             name: "Haitaka",
             dependencies: [
-                "Mecari",
+                .product(name: "Mecari", package: "Mecari.swift"),
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXOptimizers", package: "mlx-swift")
             ],
             path: "Sources/Haitaka"
         ),
-        // Japanese pronunciation prediction ported from google/mecari (Apache License 2.0, see Sources/Mecari/LICENSE).
-        .target(name: "Mecari", path: "Sources/Mecari", exclude: ["LICENSE"]),
         .executableTarget(
             name: "train",
             dependencies: ["Haitaka", .product(name: "MLX", package: "mlx-swift")],
@@ -73,7 +72,6 @@ let package = Package(
             name: "HaitakaTests",
             dependencies: ["Haitaka", .product(name: "MLX", package: "mlx-swift")],
             path: "Tests/HaitakaTests"
-        ),
-        .testTarget(name: "MecariTests", dependencies: ["Mecari"], path: "Tests/MecariTests")
+        )
     ]
 )
