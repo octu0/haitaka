@@ -372,7 +372,6 @@ case "train":
     guard let outDir = options["--out"]?.first, positional.count == 1 else {
         fail("usage: kanatext train --out <dir> [-e epochs] [--eval <prepared.tsv>]... <prepared train.tsv>")
     }
-    Device.setDefault(device: .gpu)
     MLX.GPU.set(cacheLimit: Defaults.cacheLimitBytes)
     MLXRandom.seed(Defaults.seed)
     let epochs = Int(options["-e"]?.first ?? "") ?? Defaults.epochs
@@ -446,7 +445,6 @@ case "eval":
     guard let modelDir = options["--model"]?.first, positional.isEmpty != true else {
         fail("usage: kanatext eval --model <dir> [--kana-from <eval dump.jsonl>] <prepared.tsv>...")
     }
-    Device.setDefault(device: .gpu)
     MLX.GPU.set(cacheLimit: Defaults.cacheLimitBytes)
     let (model, vocabulary) = try loadModel(from: modelDir)
     var predicted: [String: String] = [:]

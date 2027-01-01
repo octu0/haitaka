@@ -7,7 +7,6 @@ import MLX
 final class HawkTests: XCTestCase {
     override func setUp() {
         super.setUp()
-        Device.setDefault(device: .gpu)
         MLXRandom.seed(7)
     }
 

@@ -329,7 +329,12 @@ func hawkGelu(_ x: MLXArray) -> MLXArray {
 
 @inline(__always)
 func hawkRMSNorm(_ x: MLXArray, _ gain: MLXArray) -> MLXArray {
-    return x * rsqrt(mean(x * x, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon) * gain
+    return MLXFast.rmsNorm(x, weight: gain, eps: HawkWeights.rmsNormEpsilon)
+}
+
+@inline(__always)
+func hawkRMSNorm(_ x: MLXArray) -> MLXArray {
+    return MLXFast.rmsNorm(x, eps: HawkWeights.rmsNormEpsilon)
 }
 
 /// One Hawk layer. See `HawkLayerWeights` for the meaning of each weight.
@@ -727,11 +732,11 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
                 x = block(x)
             }
             if l == middle {
-                middleNormed = x * rsqrt(mean(x * x, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon)
+                middleNormed = hawkRMSNorm(x)
             }
             l += 1
         }
-        let lastNormed = x * rsqrt(mean(x * x, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon)
+        let lastNormed = hawkRMSNorm(x)
         let normed = hawkRMSNorm(x, finalNorm)
         return ((middleNormed + lastNormed) * 0.5, matmul(normed, wOut) + bOut)
     }
@@ -913,7 +918,7 @@ extension MLXHawkNetwork {
                 x = block(x)
             }
             if l == middle {
-                middleNormed = x * rsqrt(mean(x * x, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon)
+                middleNormed = hawkRMSNorm(x)
             }
             l += 1
         }
@@ -951,7 +956,7 @@ public final class MLXHawkTop: Module, @unchecked Sendable {
             }
             i += 1
         }
-        let lastNormed = h * rsqrt(mean(h * h, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon)
+        let lastNormed = hawkRMSNorm(h)
         return ((middle + lastNormed) * 0.5, h)
     }
 }

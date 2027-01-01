@@ -56,7 +56,6 @@ func runCharCTC(options: [String: [String]], positional: [String]) throws {
     if 0 < epochs && positional.count != 1 {
         fail("kanatext charctc: training needs one train manifest")
     }
-    Device.setDefault(device: .gpu)
     MemoryWatch.limitMLX(cache: SpeechDefaults.cacheLimitBytes)
     var memoryWatch = MemoryWatch()
     MLXRandom.seed(Defaults.seed)
@@ -219,7 +218,6 @@ func runKanaDump(options: [String: [String]], positional: [String]) throws {
     guard let acousticPath = options["--acoustic"]?.first, let outPath = options["--out"]?.first, positional.count == 1 else {
         fail("usage: kanatext kana-dump --acoustic <weights> --out <tsv> <manifest.jsonl>")
     }
-    Device.setDefault(device: .gpu)
     MemoryWatch.limitMLX(cache: SpeechDefaults.cacheLimitBytes)
     let weights = try HawkWeights.load(from: URL(fileURLWithPath: acousticPath))
     guard let kanaVocabulary = weights.vocabulary else {

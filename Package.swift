@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.1
 import PackageDescription
 
 let package = Package(
@@ -21,7 +21,8 @@ let package = Package(
         .executable(name: "HaitakaLabelUI", targets: ["HaitakaLabelUI"])
     ],
     dependencies: [
-        .package(url: "https://github.com/ml-explore/mlx-swift.git", from: "0.21.0"),
+        // Distributed training (JACCL) is not used.
+        .package(url: "https://github.com/ml-explore/mlx-swift.git", from: "0.33.1", traits: []),
         // Japanese pronunciation prediction (Swift port of google/mecari). Models: make mecari-models
         .package(url: "https://github.com/octu0/Mecari.swift.git", from: "2026.1226.1")
     ],

@@ -81,7 +81,6 @@ func runCharJoint(options: [String: [String]], positional: [String]) throws {
     if 0 < epochs && positional.count != 1 {
         fail("kanatext charjoint: training needs one train manifest")
     }
-    Device.setDefault(device: .gpu)
     MemoryWatch.limitMLX(cache: SpeechDefaults.cacheLimitBytes)
     var memoryWatch = MemoryWatch()
     MLXRandom.seed(Defaults.seed)

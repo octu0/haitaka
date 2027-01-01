@@ -6,7 +6,6 @@ import MLX
 final class PretrainTests: XCTestCase {
     override func setUp() {
         super.setUp()
-        Device.setDefault(device: .gpu)
         MLXRandom.seed(11)
     }
 

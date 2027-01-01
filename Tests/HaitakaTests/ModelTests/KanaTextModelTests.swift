@@ -7,7 +7,6 @@ import MLXNN
 final class KanaTextModelTests: XCTestCase {
     override func setUp() {
         super.setUp()
-        Device.setDefault(device: .gpu)
         MLXRandom.seed(3)
     }
 
