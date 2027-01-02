@@ -30,6 +30,42 @@ public enum HawkShape {
     public static let transducerContext = 3
     /// Width of the predictor embedding and of the joiner's hidden layer.
     public static let transducerDim = 256
+    /// `HAITAKA_UNET=1`: the middle half of the layers runs at 80 ms (see `HawkUNetWeights`), with these future frames per
+    /// layer (in frames of each layer's rate), so the lookahead stays within that of the plain stack.
+    public static let unet = ProcessInfo.processInfo.environment["HAITAKA_UNET"] == "1"
+    public static let unetConvRights = [2, 1, 1, 1, 1, 0, 2, 1]
+}
+
+/// Two-rate encoder (Zipformer-style): after layer `downAfter` pairs of 40 ms frames are merged into one 80 ms frame
+/// (concatenated, then `wDown`), the layers up to `upAfter` run at 80 ms, and after layer `upAfter` each 80 ms frame is
+/// expanded back into two 40 ms frames (`wUp`) and added to the stream that entered the 80 ms part, scaled per channel.
+public struct HawkUNetWeights: Sendable, Equatable {
+    public let downAfter: Int
+    public let upAfter: Int
+    public let wDown: [Float]      // [2 × modelDim, modelDim]
+    public let bDown: [Float]      // [modelDim]
+    public let wUp: [Float]        // [modelDim, 2 × modelDim]
+    public let bUp: [Float]        // [2 × modelDim]
+    public let skipScale: [Float]  // [modelDim]
+
+    public init(downAfter: Int, upAfter: Int, wDown: [Float], bDown: [Float], wUp: [Float], bUp: [Float], skipScale: [Float]) {
+        self.downAfter = downAfter
+        self.upAfter = upAfter
+        self.wDown = wDown
+        self.bDown = bDown
+        self.wUp = wUp
+        self.bUp = bUp
+        self.skipScale = skipScale
+    }
+
+    public var parameterCount: Int {
+        return wDown.count + bDown.count + wUp.count + bUp.count + skipScale.count
+    }
+
+    /// Whether layer `l` runs at 80 ms.
+    public func isCoarse(_ l: Int) -> Bool {
+        return downAfter < l && l <= upAfter
+    }
 }
 
 /// Stateless RNN-T head (Ghodsi et al. 2020): the predictor embeds the previous `context` labels and mixes them with
@@ -103,6 +139,12 @@ public struct HawkWeights: Sendable, Equatable {
     public let transducer: HawkTransducerWeights?
     /// Convolution stem before `wIn` (see `MLXConvStem`); nil: the stacked features go straight into `wIn`.
     public let stem: HawkStemWeights?
+    /// Future frames of each layer's convolution; nil: `convRight` for every layer.
+    public let layerConvRights: [Int]?
+    /// Two-rate encoder; nil: every layer runs at 40 ms.
+    public let unet: HawkUNetWeights?
+    /// Features the model was trained on.
+    public let frontEnd: FeatureFrontEndKind
 
     /// RG-LRU decay exponent c: a_t = σ(Λ)^(c·r_t).
     public static let decayExponent: Float = 8.0
@@ -131,9 +173,15 @@ public struct HawkWeights: Sendable, Equatable {
         attentionHeads: Int = 0,
         attentionWindow: Int = 0,
         transducer: HawkTransducerWeights? = nil,
-        stem: HawkStemWeights? = nil
+        stem: HawkStemWeights? = nil,
+        layerConvRights: [Int]? = nil,
+        unet: HawkUNetWeights? = nil,
+        frontEnd: FeatureFrontEndKind = .standard
     ) {
         self.inputDim = inputDim
+        self.layerConvRights = layerConvRights
+        self.unet = unet
+        self.frontEnd = frontEnd
         self.transducer = transducer
         self.stem = stem
         self.attention = attention
@@ -180,9 +228,35 @@ public struct HawkWeights: Sendable, Equatable {
         return convWidth + convRight
     }
 
-    /// Input-to-output latency in frames.
+    /// Future frames of layer `l`'s convolution.
+    public func convRight(layer l: Int) -> Int {
+        if let rights = layerConvRights {
+            return rights[l]
+        }
+        return convRight
+    }
+
+    /// Convolution taps of layer `l`.
+    public func convTaps(layer l: Int) -> Int {
+        return convWidth + convRight(layer: l)
+    }
+
+    /// Input-to-output latency in 40 ms frames (an 80 ms layer's future frame counts twice, and pairing waits one frame).
     public var lookaheadFrames: Int {
-        return convRight * numLayers
+        var total = 0
+        var l = 0
+        while l < numLayers {
+            var step = 1
+            if let u = unet, u.isCoarse(l) {
+                step = 2
+            }
+            total += convRight(layer: l) * step
+            l += 1
+        }
+        if unet != nil {
+            total += 1
+        }
+        return total
     }
 
     public var headDim: Int {
@@ -199,6 +273,12 @@ public struct HawkWeights: Sendable, Equatable {
         }
         if let head = transducer {
             n += head.parameterCount
+        }
+        if let u = unet {
+            n += u.parameterCount
+        }
+        if let st = stem {
+            n += st.w1.count + st.b1.count + st.w2.count + st.b2.count
         }
         return n
     }
@@ -247,13 +327,19 @@ public struct HawkWeights: Sendable, Equatable {
         if let chars = vocabularyCharacters {
             metadata["vocabularyCharacters"] = chars
         }
+        if frontEnd != .standard {
+            metadata["frontEnd"] = frontEnd.rawValue
+        }
+        if let rights = layerConvRights {
+            metadata["layerConvRights"] = rights.map { "\($0)" }.joined(separator: ",")
+        }
         for (i, layer) in layers.enumerated() {
             let p = "layers.\(i)."
             tensors += [
                 (p + "norm1", T(shape: [modelDim], values: layer.norm1)),
                 (p + "wGate", T(shape: [modelDim, rnnDim], values: layer.wGate)),
                 (p + "wX", T(shape: [modelDim, rnnDim], values: layer.wX)),
-                (p + "convW", T(shape: [convTaps, rnnDim], values: layer.convW)),
+                (p + "convW", T(shape: [convTaps(layer: i), rnnDim], values: layer.convW)),
                 (p + "convB", T(shape: [rnnDim], values: layer.convB)),
                 (p + "wA", T(shape: [heads, headDim, headDim], values: layer.wA)),
                 (p + "bA", T(shape: [rnnDim], values: layer.bA)),
@@ -301,6 +387,17 @@ public struct HawkWeights: Sendable, Equatable {
                 ("transducer.wPred", T(shape: [k, k], values: head.wPred)),
                 ("transducer.wJoint", T(shape: [k, outputDim], values: head.wJoint)),
                 ("transducer.bJoint", T(shape: [outputDim], values: head.bJoint)),
+            ]
+        }
+        if let u = unet {
+            metadata["unet.downAfter"] = "\(u.downAfter)"
+            metadata["unet.upAfter"] = "\(u.upAfter)"
+            tensors += [
+                ("unet.wDown", T(shape: [2 * modelDim, modelDim], values: u.wDown)),
+                ("unet.bDown", T(shape: [modelDim], values: u.bDown)),
+                ("unet.wUp", T(shape: [modelDim, 2 * modelDim], values: u.wUp)),
+                ("unet.bUp", T(shape: [2 * modelDim], values: u.bUp)),
+                ("unet.skipScale", T(shape: [modelDim], values: u.skipScale)),
             ]
         }
         if let stem {
@@ -365,6 +462,23 @@ public struct HawkWeights: Sendable, Equatable {
             stem = HawkStemWeights(channels: try size("stem.channels"), w1: try values("stem.w1"), b1: try values("stem.b1"),
                                    w2: try values("stem.w2"), b2: try values("stem.b2"))
         }
+        var unet: HawkUNetWeights? = nil
+        if metadata["unet.downAfter"] != nil {
+            unet = HawkUNetWeights(downAfter: try size("unet.downAfter"), upAfter: try size("unet.upAfter"),
+                                   wDown: try values("unet.wDown"), bDown: try values("unet.bDown"), wUp: try values("unet.wUp"),
+                                   bUp: try values("unet.bUp"), skipScale: try values("unet.skipScale"))
+        }
+        var rights: [Int]? = nil
+        if let text = metadata["layerConvRights"] {
+            rights = text.split(separator: ",").compactMap { Int($0) }
+        }
+        var frontEnd = FeatureFrontEndKind.standard
+        if let text = metadata["frontEnd"] {
+            guard let kind = FeatureFrontEndKind(rawValue: text) else {
+                throw SafeTensors.Failure.badHeader
+            }
+            frontEnd = kind
+        }
         return HawkWeights(
             inputDim: try size("inputDim"), modelDim: try size("modelDim"), rnnDim: try size("rnnDim"), mlpDim: try size("mlpDim"),
             heads: try size("heads"), convWidth: try size("convWidth"), convRight: try size("convRight"),
@@ -372,7 +486,7 @@ public struct HawkWeights: Sendable, Equatable {
             finalNorm: try values("finalNorm"), wOut: try values("wOut"), bOut: try values("bOut"),
             vocabularyCharacters: metadata["vocabularyCharacters"], attention: attention,
             attentionHeads: try size("attentionHeads"), attentionWindow: try size("attentionWindow"),
-            transducer: transducer, stem: stem)
+            transducer: transducer, stem: stem, layerConvRights: rights, unet: unet, frontEnd: frontEnd)
     }
 }
 

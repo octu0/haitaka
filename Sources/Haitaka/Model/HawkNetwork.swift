@@ -42,9 +42,17 @@ public final class HawkNetwork: @unchecked Sendable {
         }
     }
 
+    /// Whether the CPU network runs these weights (it does not run the convolution stem, per-layer lookahead or the
+    /// two-rate encoder yet).
+    public static func supports(_ weights: HawkWeights) -> Bool {
+        return weights.stem == nil && weights.unet == nil && weights.layerConvRights == nil
+    }
+
     public init(weights: HawkWeights) {
         precondition(weights.modelDim % 8 == 0 && weights.rnnDim % 8 == 0 && weights.mlpDim % 8 == 0, "widths must be multiples of 8")
-        precondition(weights.stem == nil, "the CPU network does not run the convolution stem yet")
+        precondition(Self.supports(weights), "the CPU network does not run the convolution stem or the two-rate encoder yet")
+        precondition(weights.frontEnd == StreamingFeatureFrontEnd.kind,
+                     "the weights expect \(weights.frontEnd.rawValue) features; set HAITAKA_FRONTEND to match")
         self.weights = weights
         let half = weights.attentionHeadDim / 2
         self.attentionFrequencies = (0..<half).map { pow(10000.0, -2.0 * Double($0) / Double(weights.attentionHeadDim)) }

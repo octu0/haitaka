@@ -16,8 +16,17 @@ public final class StreamingFeatureFrontEnd: @unchecked Sendable {
     public static let targetRMS: Float = 0.05
     /// Gain cap so near-silent clips do not amplify noise.
     public static let maxGain: Float = 20.0
-    /// Acoustic model input dimension (tapDim x frameStack).
-    public static let inputDim = tapDim * frameStack
+    /// Features of this process (`FeatureFrontEndKind.current`).
+    public static let kind = FeatureFrontEndKind.current
+    /// Auxiliary features per frame after the stacked taps (multi-resolution: 4 hops × 32).
+    public static let auxStackDim: Int = {
+        if kind == .multiResolution {
+            return MultiResolution.auxTapDim * frameStack
+        }
+        return 0
+    }()
+    /// Acoustic model input dimension: the stacked taps (tapDim x frameStack), then the auxiliary features.
+    public static let inputDim = tapDim * frameStack + auxStackDim
 
     @inline(__always)
     public static func gainForRMS(_ rms: Float) -> Float {
@@ -55,6 +64,14 @@ public final class StreamingFeatureFrontEnd: @unchecked Sendable {
     private var rmsSumSquares: Float = 0.0
     private var rmsSampleCount: Int = 0
 
+    private let multi: MultiResolution?
+    private var longPreemph: [Float]
+    private var longRaw: [Float]
+    private var auxNew: [Float]
+    private var prevAux: [Float]
+    private var currAux: [Float]
+    private var auxTap: [Float]
+
     public init(dspConfig: DSPConfig = DSPConfig()) {
         self.hopSize = dspConfig.hopSize
         self.frameSize = dspConfig.frameSize
@@ -71,6 +88,17 @@ public final class StreamingFeatureFrontEnd: @unchecked Sendable {
         self.tapFrame = [Float](repeating: 0.0, count: Self.tapDim)
         self.stackBuf = [Float](repeating: 0.0, count: Self.inputDim)
         self.preemphBuf = [Float](repeating: 0.0, count: dspConfig.frameSize)
+        var multi: MultiResolution? = nil
+        if Self.kind == .multiResolution {
+            multi = MultiResolution(sampleRate: dspConfig.sampleRate, frameSize: dspConfig.frameSize)
+        }
+        self.multi = multi
+        self.longPreemph = [Float](repeating: 0.0, count: MultiResolution.longWindow)
+        self.longRaw = [Float](repeating: 0.0, count: MultiResolution.longWindow)
+        self.auxNew = [Float](repeating: 0.0, count: MultiResolution.auxTapDim)
+        self.prevAux = [Float](repeating: 0.0, count: MultiResolution.auxTapDim)
+        self.currAux = [Float](repeating: 0.0, count: MultiResolution.auxTapDim)
+        self.auxTap = [Float](repeating: 0.0, count: MultiResolution.auxTapDim)
     }
 
     /// Offline use: sets the gain from a known clip RMS and stops running-RMS updates.
@@ -106,7 +134,11 @@ public final class StreamingFeatureFrontEnd: @unchecked Sendable {
             return nil
         }
         updateGain(pcmPtr: pcmPtr, count: count)
+        let first = utteranceFirstFrame
         applyPreemphasis(pcmPtr: pcmPtr, count: count)
+        if multi != nil {
+            shiftLong(pcmPtr: pcmPtr, count: count, first: first)
+        }
         if ingestMelFromPreemph() != true {
             return nil
         }
@@ -120,8 +152,10 @@ public final class StreamingFeatureFrontEnd: @unchecked Sendable {
         }
         if hasPrevMel != true {
             writeThreeTap(prev: currMel, curr: currMel, next: currMel)
+            writeAuxTap(prev: currAux, curr: currAux, next: currAux)
         } else {
             writeThreeTap(prev: prevMel, curr: currMel, next: currMel)
+            writeAuxTap(prev: prevAux, curr: currAux, next: currAux)
         }
         hasCurrMel = false
         hasPrevMel = false
@@ -130,6 +164,11 @@ public final class StreamingFeatureFrontEnd: @unchecked Sendable {
         }
         if 0 < stackFill && emittedStackCount == 0 {
             var i = stackFill * Self.tapDim
+            while i < Self.tapDim * Self.frameStack {
+                stackBuf[i] = 0.0
+                i += 1
+            }
+            i = Self.tapDim * Self.frameStack + stackFill * MultiResolution.auxTapDim
             while i < Self.inputDim {
                 stackBuf[i] = 0.0
                 i += 1
@@ -192,31 +231,96 @@ public final class StreamingFeatureFrontEnd: @unchecked Sendable {
         streamRawPrev = pcmPtr[hopSize - 1]
     }
 
+    /// Keeps the last 800 pre-emphasized and raw samples (ending where the current frame ends) for the 50 ms features.
+    @inline(__always)
+    private func shiftLong(pcmPtr: UnsafePointer<Float>, count: Int, first: Bool) {
+        let n = MultiResolution.longWindow
+        var fresh = hopSize
+        if first {
+            var i = 0
+            while i < n {
+                longPreemph[i] = 0.0
+                longRaw[i] = 0.0
+                i += 1
+            }
+            fresh = count
+        }
+        var i = 0
+        while i < n - fresh {
+            longPreemph[i] = longPreemph[i + fresh]
+            longRaw[i] = longRaw[i + fresh]
+            i += 1
+        }
+        var j = 0
+        while j < fresh {
+            longPreemph[n - fresh + j] = preemphBuf[count - fresh + j]
+            longRaw[n - fresh + j] = pcmPtr[count - fresh + j] * gain
+            j += 1
+        }
+    }
+
     @inline(__always)
     private func ingestMelFromPreemph() -> Bool {
-        let mel = preemphBuf.withUnsafeBufferPointer { buf in
-            return filterbank.extractFeatures(
-                pcmPtr: buf.baseAddress!,
-                count: frameSize,
-                workspace: workspace
-            )
+        var mel: [Float]
+        if let m = multi {
+            mel = [Float](repeating: 0.0, count: Self.melChannels)
+            preemphBuf.withUnsafeBufferPointer { s in
+                longPreemph.withUnsafeBufferPointer { lp in
+                    longRaw.withUnsafeBufferPointer { lr in
+                        mel.withUnsafeMutableBufferPointer { mb in
+                            auxNew.withUnsafeMutableBufferPointer { ab in
+                                m.extract(short: s.baseAddress!, longPreemph: lp.baseAddress!, longRaw: lr.baseAddress!,
+                                          mel: mb.baseAddress!, aux: ab.baseAddress!)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            mel = preemphBuf.withUnsafeBufferPointer { buf in
+                return filterbank.extractFeatures(
+                    pcmPtr: buf.baseAddress!,
+                    count: frameSize,
+                    workspace: workspace
+                )
+            }
         }
         if hasCurrMel != true {
             currMel = mel
+            currAux = auxNew
             hasCurrMel = true
             return false
         }
         if hasPrevMel != true {
             writeThreeTap(prev: currMel, curr: currMel, next: mel)
+            writeAuxTap(prev: currAux, curr: currAux, next: auxNew)
             prevMel = currMel
             currMel = mel
+            prevAux = currAux
+            currAux = auxNew
             hasPrevMel = true
             return true
         }
         writeThreeTap(prev: prevMel, curr: currMel, next: mel)
+        writeAuxTap(prev: prevAux, curr: currAux, next: auxNew)
         prevMel = currMel
         currMel = mel
+        prevAux = currAux
+        currAux = auxNew
         return true
+    }
+
+    /// 3-tap smoothing of the auxiliary features (multi-resolution only).
+    @inline(__always)
+    private func writeAuxTap(prev: [Float], curr: [Float], next: [Float]) {
+        if multi == nil {
+            return
+        }
+        var c = 0
+        while c < MultiResolution.auxTapDim {
+            auxTap[c] = (0.25 * prev[c]) + (0.5 * curr[c]) + (0.25 * next[c])
+            c += 1
+        }
     }
 
     @inline(__always)
@@ -240,6 +344,15 @@ public final class StreamingFeatureFrontEnd: @unchecked Sendable {
         while d < dim {
             stackBuf[offset + d] = tapFrame[d]
             d += 1
+        }
+        if multi != nil {
+            let auxDim = MultiResolution.auxTapDim
+            let auxOffset = Self.tapDim * Self.frameStack + stackFill * auxDim
+            var a = 0
+            while a < auxDim {
+                stackBuf[auxOffset + a] = auxTap[a]
+                a += 1
+            }
         }
         stackFill += 1
         if stackFill < Self.frameStack {

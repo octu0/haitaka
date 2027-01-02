@@ -354,7 +354,65 @@ if let weights = pretrainedWeights {
     }
 }
 
-var network: HawkNetwork? = importedWeights.map { HawkNetwork(weights: $0) }
+/// The acoustic model for evaluation: the CPU network, or the MLX network (one utterance at a time) for weights the CPU
+/// network does not run yet (`HawkNetwork.supports`).
+final class AcousticModel: @unchecked Sendable {
+    let weights: HawkWeights
+    let cpu: HawkNetwork?
+    let gpu: MLXHawkNetwork?
+    let lock = NSLock()
+
+    init(weights: HawkWeights) {
+        self.weights = weights
+        if HawkNetwork.supports(weights) {
+            cpu = HawkNetwork(weights: weights)
+            gpu = nil
+            return
+        }
+        cpu = nil
+        gpu = MLXHawkNetwork(weights: weights)
+    }
+
+    var runsOnGPU: Bool {
+        return cpu == nil
+    }
+
+    func logProbs(features: [[Float]]) -> [[Float]] {
+        if let c = cpu {
+            return c.logProbs(features: features)
+        }
+        if features.isEmpty {
+            return []
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        let frames = features.count
+        let dim = weights.inputDim
+        var flat = [Float](repeating: 0.0, count: frames * dim)
+        var t = 0
+        while t < frames {
+            var d = 0
+            while d < dim {
+                flat[t * dim + d] = features[t][d]
+                d += 1
+            }
+            t += 1
+        }
+        let logits = gpu!(MLXArray(flat, [1, frames, dim]))
+        let values = (logits - logSumExp(logits, axis: -1, keepDims: true)).asArray(Float.self)
+        let v = weights.outputDim
+        var out: [[Float]] = []
+        out.reserveCapacity(frames)
+        t = 0
+        while t < frames {
+            out.append(Array(values[(t * v) ..< ((t + 1) * v)]))
+            t += 1
+        }
+        return out
+    }
+}
+
+var trainedWeights: HawkWeights? = importedWeights
 
 if 0 < epochs {
     let allTargets: [[Int]] = (0..<dataset.count).map { kanaVocabulary.textToIds(dataset.hiraganaText(at: $0)) }
@@ -709,13 +767,17 @@ if 0 < epochs {
         print("  epoch \(bestEpoch) (loss \(String(format: "%.4f", bestLoss))) beats the final epoch; using its weights")
     }
     print("\nGPU training done (total \(String(format: "%.3f", CFAbsoluteTimeGetCurrent() - trainStartTime)) s)")
-    network = HawkNetwork(weights: mlxNetwork.exportWeights(vocabulary: kanaVocabulary))
+    trainedWeights = mlxNetwork.exportWeights(vocabulary: kanaVocabulary)
     MLX.Memory.clearCache()
 }
 
-guard let model = network else {
+guard let modelWeights = trainedWeights else {
     print("error: no weights to evaluate (-e 0 requires --import-weights)")
     exit(1)
+}
+let model = AcousticModel(weights: modelWeights)
+if model.runsOnGPU {
+    print("evaluating on the GPU (the CPU network does not run these weights yet)")
 }
 
 if let expPath = exportWeightsPath {

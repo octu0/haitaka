@@ -158,8 +158,15 @@ public final class MLXHawkTrainer: @unchecked Sendable {
             if consistency {
                 let rows = x.dim(0)
                 let frames = x.dim(1)
-                x = (x.reshaped([rows, frames, stack, tap]) * arrays[9].reshaped([rows, 1, 1, tap])
-                     * arrays[8].reshaped([rows, frames, 1, 1])).reshaped([rows, frames, stack * tap])
+                let timeMask = arrays[8].reshaped([rows, frames, 1])
+                let taps = x[0..., 0..., 0 ..< (stack * tap)]
+                let masked = (taps.reshaped([rows, frames, stack, tap]) * arrays[9].reshaped([rows, 1, 1, tap])
+                              * timeMask.reshaped([rows, frames, 1, 1])).reshaped([rows, frames, stack * tap])
+                if stack * tap < x.dim(2) {
+                    x = concatenated([masked, x[0..., 0..., (stack * tap)...] * timeMask], axis: 2)
+                } else {
+                    x = masked
+                }
             }
             let out = model.logitsWithIntermediate(x, frameCounts: arrays[7], intermediateAfter: interAfter)
             var parts: [MLXArray] = []

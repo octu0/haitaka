@@ -329,12 +329,12 @@ func hawkGelu(_ x: MLXArray) -> MLXArray {
 
 @inline(__always)
 func hawkRMSNorm(_ x: MLXArray, _ gain: MLXArray) -> MLXArray {
-    return MLXFast.rmsNorm(x, weight: gain, eps: HawkWeights.rmsNormEpsilon)
+    return x * rsqrt(mean(x * x, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon) * gain
 }
 
 @inline(__always)
 func hawkRMSNorm(_ x: MLXArray) -> MLXArray {
-    return MLXFast.rmsNorm(x, eps: HawkWeights.rmsNormEpsilon)
+    return x * rsqrt(mean(x * x, axis: -1, keepDims: true) + HawkWeights.rmsNormEpsilon)
 }
 
 /// One Hawk layer. See `HawkLayerWeights` for the meaning of each weight.
@@ -555,6 +555,10 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
     public var characterHead: [MLXCharacterReadout] = []
     /// Convolution stem before `wIn` (empty: none). A fresh network gets one with `HAITAKA_STEM=conv2d`.
     public var stem: [MLXConvStem] = []
+    /// Two-rate encoder (empty: every layer at 40 ms).
+    public var unet: [MLXUNetBridge] = []
+    /// Future frames of each layer's convolution; empty: `convRight` for every layer.
+    public let layerConvRights: [Int]
 
     public init(
         inputDim: Int,
@@ -571,8 +575,12 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
         attentionKVHeads: Int = HawkShape.attentionKVHeads,
         attentionWindow: Int = HawkShape.attentionWindow,
         attentionWindows: [Int] = HawkShape.attentionWindows,
-        transducer: Bool = false
+        transducer: Bool = false,
+        layerConvRights: [Int] = [],
+        unet: Bool = false
     ) {
+        precondition(layerConvRights.isEmpty || layerConvRights.count == numLayers, "one lookahead per layer")
+        self.layerConvRights = layerConvRights
         self.inputDim = inputDim
         self.attentionHeads = attentionAfter.isEmpty ? 0 : attentionHeads
         self.attentionWindow = attentionAfter.isEmpty ? 0 : attentionWindow
@@ -591,7 +599,11 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
         var built: [MLXHawkLayer] = []
         var l = 0
         while l < numLayers {
-            built.append(MLXHawkLayer(modelDim: modelDim, rnnDim: rnnDim, mlpDim: mlpDim, heads: heads, convWidth: convWidth, convRight: convRight, numLayers: numLayers))
+            var right = convRight
+            if layerConvRights.isEmpty != true {
+                right = layerConvRights[l]
+            }
+            built.append(MLXHawkLayer(modelDim: modelDim, rnnDim: rnnDim, mlpDim: mlpDim, heads: heads, convWidth: convWidth, convRight: right, numLayers: numLayers))
             l += 1
         }
         self.layers = built
@@ -616,6 +628,9 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
         if ProcessInfo.processInfo.environment["HAITAKA_STEM"] == "conv2d" {
             self.stem = [MLXConvStem(channels: MLXConvStem.defaultChannels)]
         }
+        if unet {
+            self.unet = [MLXUNetBridge(modelDim: modelDim, downAfter: numLayers / 4 - 1, upAfter: (3 * numLayers) / 4 - 1)]
+        }
     }
 
     /// The stacked features [B, T, inputDim] (through the stem, if any) projected to [B, T, modelDim].
@@ -629,6 +644,10 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
 
     /// Network with the default shape (`HawkShape`) on the standard feature input.
     public convenience init(outputDim: Int, transducer: Bool = false) {
+        var rights: [Int] = []
+        if HawkShape.unet {
+            rights = HawkShape.unetConvRights
+        }
         self.init(
             inputDim: StreamingFeatureFrontEnd.inputDim,
             modelDim: HawkShape.modelDim,
@@ -640,7 +659,9 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
             numLayers: HawkShape.numLayers,
             outputDim: outputDim,
             attentionAfter: HawkShape.attentionAfter,
-            transducer: transducer
+            transducer: transducer,
+            layerConvRights: rights,
+            unet: HawkShape.unet
         )
     }
 
@@ -660,11 +681,18 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
             attentionKVHeads: max(1, weights.attentionKVHeads),
             attentionWindow: max(1, weights.attentionWindow),
             attentionWindows: weights.attention.map { $0.window },
-            transducer: weights.transducer != nil
+            transducer: weights.transducer != nil,
+            layerConvRights: weights.layerConvRights ?? []
         )
+        precondition(weights.frontEnd == StreamingFeatureFrontEnd.kind,
+                     "the weights expect \(weights.frontEnd.rawValue) features; set HAITAKA_FRONTEND to match")
         stem = []
         if let sw = weights.stem {
             stem = [MLXConvStem(channels: sw.channels)]
+        }
+        unet = []
+        if let u = weights.unet {
+            unet = [MLXUNetBridge(modelDim: weights.modelDim, downAfter: u.downAfter, upAfter: u.upAfter)]
         }
         importWeights(from: weights)
     }
@@ -690,23 +718,11 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
     /// and its attention blocks, for intermediate CTC.
     public func logitsWithIntermediate(_ features: MLXArray, frameCounts: MLXArray? = nil, intermediateAfter: [Int])
         -> (output: MLXArray, logits: MLXArray, intermediate: [MLXArray]) {
-        var x = project(features)
-        var frameMask: MLXArray? = nil
-        if let counts = frameCounts, 0 < convRight {
-            let positions = MLXArray(0..<features.shape[1]).reshaped([1, features.shape[1], 1])
-            frameMask = (positions .< counts.reshaped([-1, 1, 1])).asType(.float32)
-        }
         var intermediate: [MLXArray] = []
-        var l = 0
-        while l < layers.count {
-            x = layers[l](x, frameMask: frameMask)
-            for block in attention where block.after == l {
-                x = block(x)
-            }
+        let x = run(features, frameCounts: frameCounts, layerCount: layers.count) { l, h in
             if intermediateAfter.contains(l) {
-                intermediate.append(matmul(hawkRMSNorm(x, finalNorm), wOut) + bOut)
+                intermediate.append(matmul(hawkRMSNorm(h(), self.finalNorm), self.wOut) + self.bOut)
             }
-            l += 1
         }
         let normed = hawkRMSNorm(x, finalNorm)
         return (normed, matmul(normed, wOut) + bOut, intermediate)
@@ -717,45 +733,86 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
     /// last layer is shaped by the CTC readout and repeats the kana; the middle layer keeps more of the sound. Also the
     /// CTC logits.
     public func listenFrames(_ features: MLXArray, frameCounts: MLXArray? = nil) -> (frames: MLXArray, logits: MLXArray) {
-        var x = project(features)
-        var frameMask: MLXArray? = nil
-        if let counts = frameCounts, 0 < convRight {
-            let positions = MLXArray(0..<features.shape[1]).reshaped([1, features.shape[1], 1])
-            frameMask = (positions .< counts.reshaped([-1, 1, 1])).asType(.float32)
-        }
         let middle = max(0, layers.count / 2 - 1)
-        var middleNormed = x
-        var l = 0
-        while l < layers.count {
-            x = layers[l](x, frameMask: frameMask)
-            for block in attention where block.after == l {
-                x = block(x)
-            }
+        var middleNormed: MLXArray? = nil
+        let x = run(features, frameCounts: frameCounts, layerCount: layers.count) { l, h in
             if l == middle {
-                middleNormed = hawkRMSNorm(x)
+                middleNormed = hawkRMSNorm(h())
             }
-            l += 1
         }
         let lastNormed = hawkRMSNorm(x)
         let normed = hawkRMSNorm(x, finalNorm)
-        return ((middleNormed + lastNormed) * 0.5, matmul(normed, wOut) + bOut)
+        return ((middleNormed! + lastNormed) * 0.5, matmul(normed, wOut) + bOut)
     }
 
     /// Residual stream [B, T, modelDim] after the first `layerCount` layers.
     public func hidden(_ features: MLXArray, frameCounts: MLXArray? = nil, layerCount: Int) -> MLXArray {
-        var x = project(features)
-        var frameMask: MLXArray? = nil
-        if let counts = frameCounts, 0 < convRight {
-            let positions = MLXArray(0..<features.shape[1]).reshaped([1, features.shape[1], 1])
-            frameMask = (positions .< counts.reshaped([-1, 1, 1])).asType(.float32)
+        return run(features, frameCounts: frameCounts, layerCount: layerCount, visit: nil)
+    }
+
+    /// Frame masks [B, T, 1] of the 40 ms and 80 ms layers (nil without frame counts or when nothing looks ahead).
+    func frameMasks(frames: Int, frameCounts: MLXArray?) -> (fine: MLXArray?, coarse: MLXArray?) {
+        var lookahead = convRight
+        for r in layerConvRights {
+            lookahead = max(lookahead, r)
         }
+        guard let counts = frameCounts, 0 < lookahead || unet.isEmpty != true else {
+            return (nil, nil)
+        }
+        let positions = MLXArray(0..<frames).reshaped([1, frames, 1])
+        let fine = (positions .< counts.reshaped([-1, 1, 1])).asType(.float32)
+        if unet.isEmpty {
+            return (fine, nil)
+        }
+        // An 80 ms frame is valid when its first 40 ms frame is.
+        let half = (frames + 1) / 2
+        let firstOfPair = MLXArray(Array(stride(from: Int32(0), to: Int32(2 * half), by: 2))).reshaped([1, half, 1])
+        return (fine, (firstOfPair .< counts.reshaped([-1, 1, 1])).asType(.float32))
+    }
+
+    /// Runs the first `layerCount` layers (and their attention blocks) and returns the residual stream at 40 ms. After each
+    /// layer `visit` gets its index and the stream at 40 ms (an 80 ms stream is expanded by repeating frames on request).
+    func run(_ features: MLXArray, frameCounts: MLXArray?, layerCount: Int, visit: ((Int, () -> MLXArray) -> Void)?) -> MLXArray {
+        let frames = features.dim(1)
+        var x = project(features)
+        let masks = frameMasks(frames: frames, frameCounts: frameCounts)
+        var skip = x
+        var coarse = false
         var l = 0
         while l < layerCount {
-            x = layers[l](x, frameMask: frameMask)
+            var mask = masks.fine
+            if coarse {
+                mask = masks.coarse
+            }
+            x = layers[l](x, frameMask: mask)
             for block in attention where block.after == l {
                 x = block(x)
             }
+            if let v = visit {
+                let current = x
+                let isCoarse = coarse
+                v(l) {
+                    if isCoarse {
+                        return MLXUNetBridge.repeatFrames(current, frames: frames)
+                    }
+                    return current
+                }
+            }
+            if let u = unet.first {
+                if l == u.downAfter {
+                    skip = x
+                    x = u.down(x, frameMask: masks.fine)
+                    coarse = true
+                }
+                if l == u.upAfter && coarse {
+                    x = u.up(x, skip: skip)
+                    coarse = false
+                }
+            }
             l += 1
+        }
+        if coarse {
+            return MLXUNetBridge.repeatFrames(x, frames: frames)
         }
         return x
     }
@@ -804,7 +861,7 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
             items.append((p + "norm1", MLXArray(lw.norm1, [d])))
             items.append((p + "wGate", MLXArray(lw.wGate, [d, r])))
             items.append((p + "wX", MLXArray(lw.wX, [d, r])))
-            items.append((p + "convW", MLXArray(lw.convW, [w.convTaps, r])))
+            items.append((p + "convW", MLXArray(lw.convW, [w.convTaps(layer: l), r])))
             items.append((p + "convB", MLXArray(lw.convB, [r])))
             items.append((p + "wA", MLXArray(lw.wA, [w.heads, hd, hd])))
             items.append((p + "bA", MLXArray(lw.bA, [r])))
@@ -841,6 +898,13 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
             items.append(("stem.0.w2", MLXArray(sw.w2, [c, 3, 3, c])))
             items.append(("stem.0.b2", MLXArray(sw.b2, [c])))
         }
+        if let u = w.unet, unet.isEmpty != true {
+            items.append(("unet.0.wDown", MLXArray(u.wDown, [2 * d, d])))
+            items.append(("unet.0.bDown", MLXArray(u.bDown, [d])))
+            items.append(("unet.0.wUp", MLXArray(u.wUp, [d, 2 * d])))
+            items.append(("unet.0.bUp", MLXArray(u.bUp, [2 * d])))
+            items.append(("unet.0.skipScale", MLXArray(u.skipScale, [d])))
+        }
         update(parameters: ModuleParameters.unflattened(items))
         eval(self)
     }
@@ -849,6 +913,10 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
         eval(self)
         func values(_ x: MLXArray) -> [Float] {
             return x.asArray(Float.self)
+        }
+        var rights: [Int]? = nil
+        if layerConvRights.isEmpty != true {
+            rights = layerConvRights
         }
         let exported = layers.map { layer in
             HawkLayerWeights(
@@ -893,7 +961,13 @@ public final class MLXHawkNetwork: Module, @unchecked Sendable {
             },
             stem: stem.first.map { st in
                 HawkStemWeights(channels: st.b1.dim(0), w1: values(st.w1), b1: values(st.b1), w2: values(st.w2), b2: values(st.b2))
-            }
+            },
+            layerConvRights: rights,
+            unet: unet.first.map { u in
+                HawkUNetWeights(downAfter: u.downAfter, upAfter: u.upAfter, wDown: values(u.wDown), bDown: values(u.bDown),
+                                wUp: values(u.wUp), bUp: values(u.bUp), skipScale: values(u.skipScale))
+            },
+            frontEnd: StreamingFeatureFrontEnd.kind
         )
     }
 }
@@ -910,6 +984,7 @@ extension MLXHawkNetwork {
         }
         let middle = max(0, layers.count / 2 - 1)
         precondition(middle < first, "the trained layers must start above the middle layer")
+        precondition(unet.isEmpty, "the two-rate encoder is not split for training the upper layers")
         var middleNormed = x
         var l = 0
         while l < first {
@@ -999,17 +1074,78 @@ public final class MLXConvStem: Module, @unchecked Sendable {
         super.init()
     }
 
-    /// features [B, T, 4 × 128] → [B, T, 16 × channels].
+    /// features [B, T, 4 × 128 (+ auxiliary)] → [B, T, 16 × channels (+ the auxiliary features unchanged)].
     public func callAsFunction(_ features: MLXArray) -> MLXArray {
         let b = features.dim(0)
         let t = features.dim(1)
         let mel = StreamingFeatureFrontEnd.melChannels
-        let hops = features.reshaped([b, t * StreamingFeatureFrontEnd.frameStack, 2, mel]).transposed(0, 1, 3, 2)
+        let stacked = StreamingFeatureFrontEnd.tapDim * StreamingFeatureFrontEnd.frameStack
+        let hops = features[0..., 0..., 0 ..< stacked].reshaped([b, t * StreamingFeatureFrontEnd.frameStack, 2, mel]).transposed(0, 1, 3, 2)
         func layer(_ x: MLXArray, _ w: MLXArray, _ bias: MLXArray) -> MLXArray {
             let padded = concatenated([MLXArray.zeros([x.dim(0), 2, x.dim(2), x.dim(3)]), x], axis: 1)
             return gelu(conv2d(padded, w, stride: [2, 2], padding: [0, 1]) + bias)
         }
-        let h = layer(layer(hops, w1, b1), w2, b2)
-        return h.reshaped([b, t, h.dim(2) * h.dim(3)])
+        let h = layer(layer(hops, w1, b1), w2, b2).reshaped([b, t, -1])
+        if stacked < features.dim(2) {
+            return concatenated([h, features[0..., 0..., stacked...]], axis: 2)
+        }
+        return h
+    }
+}
+
+
+/// The 40 ms ↔ 80 ms transitions of the two-rate encoder (see `HawkUNetWeights`).
+public final class MLXUNetBridge: Module, @unchecked Sendable {
+    public let downAfter: Int
+    public let upAfter: Int
+    public var wDown: MLXArray
+    public var bDown: MLXArray
+    public var wUp: MLXArray
+    public var bUp: MLXArray
+    public var skipScale: MLXArray
+
+    public init(modelDim: Int, downAfter: Int, upAfter: Int) {
+        self.downAfter = downAfter
+        self.upAfter = upAfter
+        let downBound = sqrt(3.0 / Float(2 * modelDim))
+        wDown = MLXRandom.uniform(low: -downBound, high: downBound, [2 * modelDim, modelDim])
+        // Bias with RMS 0.1, as `bIn`, so silent frames keep a nonzero stream.
+        let biasBound = 0.1 * sqrt(Float(3.0))
+        bDown = MLXRandom.uniform(low: -biasBound, high: biasBound, [modelDim])
+        let upBound = sqrt(3.0 / Float(modelDim))
+        wUp = MLXRandom.uniform(low: -upBound, high: upBound, [modelDim, 2 * modelDim])
+        bUp = MLXArray.zeros([2 * modelDim])
+        skipScale = MLXArray.ones([modelDim])
+        super.init()
+    }
+
+    /// [B, T, D] at 40 ms → [B, ⌈T/2⌉, D] at 80 ms: frames past the end are zeroed, an odd last frame is paired with zeros.
+    public func down(_ x: MLXArray, frameMask: MLXArray?) -> MLXArray {
+        var m = x
+        if let mask = frameMask {
+            m = x * mask
+        }
+        let b = m.dim(0)
+        let d = m.dim(2)
+        if m.dim(1) % 2 == 1 {
+            m = concatenated([m, MLXArray.zeros([b, 1, d])], axis: 1)
+        }
+        return matmul(m.reshaped([b, m.dim(1) / 2, 2 * d]), wDown) + bDown
+    }
+
+    /// [B, T2, D] at 80 ms → two 40 ms frames each, cut to the skip stream's length and added to it (scaled).
+    public func up(_ z: MLXArray, skip: MLXArray) -> MLXArray {
+        let b = z.dim(0)
+        let d = z.dim(2)
+        let expanded = (matmul(z, wUp) + bUp).reshaped([b, z.dim(1) * 2, d])
+        return skip * skipScale + expanded[0..., 0 ..< skip.dim(1), 0...]
+    }
+
+    /// Each 80 ms frame repeated for its two 40 ms frames, cut to `frames`.
+    public static func repeatFrames(_ z: MLXArray, frames: Int) -> MLXArray {
+        let b = z.dim(0)
+        let d = z.dim(2)
+        let e = z.expandedDimensions(axis: 2)
+        return concatenated([e, e], axis: 2).reshaped([b, z.dim(1) * 2, d])[0..., 0 ..< frames, 0...]
     }
 }
